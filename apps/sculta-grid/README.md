@@ -32,7 +32,7 @@ BIN=apps/sculta-grid/target/debug/sculta-grid
 
 ## Features
 
-- **Dynamic grid subdivision (`1..=24`)**: Step with `−` / `+` or presets `1, 2, 4, 6, 9, 10, 12, 16`. Every cell renders with an aspect-matched `Camera` so wide and tall panes fill cleanly.
+- **Dynamic grid subdivision (`1..=24`) & live resize reflow**: Step with `−` / `+` or presets `1, 2, 4, 6, 9, 10, 12, 16`. Every cell renders with an aspect-matched `Camera` and automatically re-renders when resizing or fullscreening the window.
 - **Click to evolve, drag to orbit, `sync` & `diff`**:
   - Click any viewport to evolve the next generation; drag past 4 px to orbit live.
   - Toggle **`sync`** to orbit all cells simultaneously for silhouette comparison.
@@ -40,11 +40,14 @@ BIN=apps/sculta-grid/target/debug/sculta-grid
 - **Pin/Crossover & Reject-in-Place**:
   - Pin 2+ cells and click **`breed (N)`** (`⌘B`) to cross over their proportions, traits, or Sculta-Pipe scripts.
   - Click **`×`** on a cell to negatively train the taste model and immediately replace only that slot.
-- **Taste learning**: Persistent online Bradley-Terry (logistic SGD) preference model over 14 geometric & material features (`~/Library/Application Support/sculta-grid/taste.json`).
-- **Parametric Kitbasher & Local LLM**:
+- **Named Taste Profiles & Persistent Shape Stash**:
+  - Online Bradley-Terry (logistic SGD) preference learning over 14 geometric & material features, organized into switchable/creatable profiles (`~/Library/Application Support/sculta-grid/profiles/<name>.json`, auto-migrating legacy `taste.json`).
+  - Click **`stash`** in the Inspector to bookmark shapes into `stash.json`, then **`load`**, **`evolve`**, or **`cross`** them across sessions.
+- **Parametric Kitbasher, Streaming Local LLM & Multi-Model Arena**:
   - **Parametric**: 12 archetypes (`spaceship`, `mech`, `drone`, `vehicle`, `building`, `furniture`, `weapon`, `helmet`, `gadget`, `vessel`, `crystal`, plus a prompt-driven `kitbash` composer parsing proportion, geometry, and color keywords).
-  - **Local LLM**: Inline **`llm`** sidebar tab with presets for Ollama (`127.0.0.1:11434`), `llama.cpp` (`127.0.0.1:8080/v1`, with `sculta_lang::SPEC_PIPE_GBNF` constrained decoding toggle), and oMLX / MLX (`127.0.0.1:8000/v1`), model discovery, concurrency/repair controls, and session telemetry.
-- **Live Editable Inspector & Export**: Multiline Sculta-Pipe editor with live `re-run` (`⌘↵`), `revert`, custom-script evolution (`mutate_raw_script`), and `.sculta` / `.glb` / `.stl` / `.step` / `.svg` export to `./exports/`.
+  - **Streaming Local LLM**: Inline **`llm`** sidebar tab with presets for Ollama (`127.0.0.1:11434`), `llama.cpp` (`127.0.0.1:8080/v1`, with `sculta_lang::SPEC_PIPE_GBNF` constrained decoding toggle), and oMLX / MLX (`127.0.0.1:8000/v1`). Tokens stream live into loading cells and the Inspector over NDJSON / SSE.
+  - **Multi-Model Arena**: Enable **`arena`** with 2+ local models to round-robin cells across models and track a persistent **`LEADERBOARD`** (`arena.json`) of cross-model win rates and average latency from your taste picks.
+- **Live Editable Inspector & Export**: Multiline Sculta-Pipe editor with live `re-run` (`⌘↵`), `revert`, `stash`, custom-script evolution (`mutate_raw_script`), and `.sculta` / `.glb` / `.stl` / `.step` / `.svg` export to `./exports/`.
 
 ## Keyboard Shortcuts
 

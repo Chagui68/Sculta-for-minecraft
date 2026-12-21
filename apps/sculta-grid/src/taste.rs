@@ -292,13 +292,18 @@ impl TasteModel {
         Self::default()
     }
 
-    /// Return the default on-disk path for persisted taste state.
+    /// Return the base on-disk application data directory for persisted studio state.
     #[must_use]
-    pub fn default_path() -> PathBuf {
+    pub fn data_dir() -> PathBuf {
         if let Ok(custom) = std::env::var("SCULTA_GRID_TASTE") {
             let trimmed = custom.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+                let p = PathBuf::from(trimmed);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    return parent.to_path_buf();
+                }
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -307,18 +312,118 @@ impl TasteModel {
                 return PathBuf::from(home)
                     .join("Library")
                     .join("Application Support")
-                    .join("sculta-grid")
-                    .join("taste.json");
+                    .join("sculta-grid");
             }
             #[cfg(not(target_os = "macos"))]
             {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("sculta-grid")
-                    .join("taste.json");
+                return PathBuf::from(home).join(".config").join("sculta-grid");
             }
         }
-        PathBuf::from("sculta-grid-taste.json")
+        PathBuf::from(".")
+    }
+
+    /// Return the default on-disk path for legacy single-file taste state.
+    #[must_use]
+    pub fn default_path() -> PathBuf {
+        if let Ok(custom) = std::env::var("SCULTA_GRID_TASTE") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        let dir = Self::data_dir();
+        if dir == Path::new(".") {
+            PathBuf::from("sculta-grid-taste.json")
+        } else {
+            dir.join("taste.json")
+        }
+    }
+
+    /// Return the directory storing named taste profile JSON files.
+    #[must_use]
+    pub fn profiles_dir() -> PathBuf {
+        Self::data_dir().join("profiles")
+    }
+
+    /// Normalize a user-provided profile name into a safe filename slug (`default` if empty).
+    #[must_use]
+    pub fn sanitize_profile_name(raw: &str) -> String {
+        let mut out = String::new();
+        let mut last_dash = false;
+        for ch in raw.trim().chars() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || lower == '_' {
+                out.push(lower);
+                last_dash = false;
+            } else if !last_dash && !out.is_empty() {
+                out.push('-');
+                last_dash = true;
+            }
+            if out.len() >= 24 {
+                break;
+            }
+        }
+        let trimmed = out.trim_matches('-').to_owned();
+        if trimmed.is_empty() {
+            "default".to_owned()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Resolve the JSON file path for a named profile inside `profiles_dir`.
+    #[must_use]
+    pub fn profile_path(profiles_dir: &Path, name: &str) -> PathBuf {
+        profiles_dir.join(format!("{}.json", Self::sanitize_profile_name(name)))
+    }
+
+    /// List available profile names in `profiles_dir`, always starting with `"default"`.
+    #[must_use]
+    pub fn list_profiles(profiles_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(entries) = fs::read_dir(profiles_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let slug = Self::sanitize_profile_name(stem);
+                    if slug != "default" && !names.iter().any(|n| n == &slug) {
+                        names.push(slug);
+                    }
+                }
+            }
+        }
+        names.sort();
+        let mut out = Vec::with_capacity(names.len() + 1);
+        out.push("default".to_owned());
+        out.extend(names);
+        out
+    }
+
+    /// Load a named profile, transparently migrating legacy `taste.json` into `"default"` on first read.
+    #[must_use]
+    pub fn load_profile(profiles_dir: &Path, legacy_path: &Path, name: &str) -> (Self, PathBuf) {
+        let slug = Self::sanitize_profile_name(name);
+        if slug == "default"
+            && std::env::var("SCULTA_GRID_TASTE")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            return (
+                Self::load_or_default(legacy_path),
+                legacy_path.to_path_buf(),
+            );
+        }
+        let path = Self::profile_path(profiles_dir, &slug);
+        if path.exists() {
+            return (Self::load_or_default(&path), path);
+        }
+        if slug == "default" && legacy_path.exists() {
+            let migrated = Self::load_or_default(legacy_path);
+            return (migrated, path);
+        }
+        (Self::new(), path)
     }
 
     /// Load a previously saved model, falling back to an empty model if missing or invalid.
@@ -565,6 +670,109 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
+const MAX_STASH_ITEMS: usize = 48;
+
+/// A bookmarked Sculta-Pipe blockout saved across sessions for recall, evolution, or crossover.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StashedShape {
+    pub id: u64,
+    pub name: String,
+    pub prompt: String,
+    pub label: String,
+    pub script: String,
+    pub stats: SceneStats,
+    pub features: FeatureVec,
+}
+
+/// Persistent gallery of favorite shapes saved to `stash.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShapeStash {
+    pub items: Vec<StashedShape>,
+    pub next_id: u64,
+}
+
+impl ShapeStash {
+    /// Return the default on-disk path for persisted bookmarked shapes.
+    #[must_use]
+    pub fn default_path() -> PathBuf {
+        TasteModel::data_dir().join("stash.json")
+    }
+
+    /// Load persisted stashed shapes, returning an empty stash if missing or unreadable.
+    #[must_use]
+    pub fn load_or_default(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut stash: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let max_existing = stash.items.iter().map(|s| s.id).max().unwrap_or(0);
+        if stash.next_id <= max_existing {
+            stash.next_id = max_existing + 1;
+        }
+        stash
+    }
+
+    /// Persist the stash to disk as formatted JSON.
+    ///
+    /// # Errors
+    /// Returns an error string if the directory or file cannot be written.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create stash dir {}: {e}", parent.display()))?;
+        }
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize stash: {e}"))?;
+        fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// Bookmark a shape (deduplicating identical scripts) and return its assigned ID.
+    pub fn add(
+        &mut self,
+        prompt: &str,
+        label: &str,
+        script: String,
+        stats: SceneStats,
+        features: FeatureVec,
+    ) -> u64 {
+        if let Some(existing) = self.items.iter().find(|item| item.script == script) {
+            return existing.id;
+        }
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let name = format!("{prompt} · {label}");
+        self.items.push(StashedShape {
+            id,
+            name,
+            prompt: prompt.to_owned(),
+            label: label.to_owned(),
+            script,
+            stats,
+            features,
+        });
+        if self.items.len() > MAX_STASH_ITEMS {
+            let excess = self.items.len() - MAX_STASH_ITEMS;
+            self.items.drain(0..excess);
+        }
+        id
+    }
+
+    /// Look up a stashed shape by ID.
+    #[must_use]
+    pub fn get(&self, id: u64) -> Option<&StashedShape> {
+        self.items.iter().find(|s| s.id == id)
+    }
+
+    /// Remove a stashed shape by ID.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|s| s.id != id);
+        self.items.len() != before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +840,84 @@ mod tests {
         assert!(model.score(&tall) < model.score(&wide));
         assert_eq!(model.total_rejects, 1);
         assert!(model.history[0].rejected);
+    }
+
+    #[test]
+    fn profile_name_sanitization_and_migration_work() {
+        assert_eq!(
+            TasteModel::sanitize_profile_name("  Sci-Fi / Ships! "),
+            "sci-fi-ships"
+        );
+        assert_eq!(TasteModel::sanitize_profile_name("   "), "default");
+
+        let base =
+            std::env::temp_dir().join(format!("sculta_grid_prof_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let profiles = base.join("profiles");
+        let legacy = base.join("taste.json");
+
+        let mut legacy_model = TasteModel::new();
+        legacy_model.total_picks = 42;
+        legacy_model.save(&legacy).expect("save legacy");
+
+        let (loaded, target) = TasteModel::load_profile(&profiles, &legacy, "default");
+        assert_eq!(loaded.total_picks, 42);
+        assert_eq!(target, profiles.join("default.json"));
+
+        let mut custom = TasteModel::new();
+        custom.total_picks = 7;
+        custom
+            .save(&TasteModel::profile_path(&profiles, "Furniture Lab"))
+            .expect("save custom");
+        let listed = TasteModel::list_profiles(&profiles);
+        assert_eq!(
+            listed,
+            vec!["default".to_owned(), "furniture-lab".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shape_stash_round_trips_and_deduplicates() {
+        let path = std::env::temp_dir().join(format!(
+            "sculta_grid_stash_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut stash = ShapeStash::default();
+        let id1 = stash.add(
+            "spaceship",
+            "delta",
+            "hull = box(1,2,0.5)".to_owned(),
+            wide_stats(),
+            FeatureVec::default(),
+        );
+        let id1_dup = stash.add(
+            "spaceship",
+            "delta",
+            "hull = box(1,2,0.5)".to_owned(),
+            wide_stats(),
+            FeatureVec::default(),
+        );
+        assert_eq!(id1, id1_dup);
+        let id2 = stash.add(
+            "mech",
+            "heavy",
+            "torso = box(2,2,2)".to_owned(),
+            tall_stats(),
+            FeatureVec::default(),
+        );
+        assert_ne!(id1, id2);
+        stash.save(&path).expect("save stash");
+
+        let mut reloaded = ShapeStash::load_or_default(&path);
+        assert_eq!(reloaded.items.len(), 2);
+        assert!(reloaded.remove(id1));
+        assert_eq!(reloaded.items.len(), 1);
+        assert!(reloaded.get(id2).is_some());
+
+        let _ = fs::remove_file(&path);
     }
 }

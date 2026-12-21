@@ -151,6 +151,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(t.bg_canvas)
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            s.handle_window_layout(rect[2], rect[3]);
+        })
         .child(titlebar(s, t, chrome.leading, chrome.trailing))
         .child(workspace)
         .child(statusbar(s, t))
@@ -223,7 +226,14 @@ fn titlebar(s: &State, t: Tokens, leading_inset: f32, trailing_inset: f32) -> El
 
     let mode_label = match s.mode {
         GenerationMode::Parametric => "parametric".to_owned(),
-        GenerationMode::LocalLlm => format!("llm:{}", s.llm_cfg.model),
+        GenerationMode::LocalLlm => {
+            let pool = s.llm_cfg.active_arena_pool(&s.detected_models);
+            if s.llm_cfg.arena_enabled && pool.len() >= 2 {
+                format!("arena:{}", pool.len())
+            } else {
+                format!("llm:{}", s.llm_cfg.model)
+            }
+        }
     };
     let mode_chip = chip_btn(
         "btn-mode",
@@ -614,13 +624,16 @@ fn cell_card(s: &State, t: Tokens, cell: &Cell, index: usize, total: usize) -> E
     let compact = total >= 9 || (s.drawer != DrawerTab::Closed && total >= 6);
 
     let (mark_color, score_text, stats_text, source_badge, is_ready) = match &cell.state {
-        CellState::Loading(msg) => (
-            t.border_strong,
-            None,
-            msg.to_ascii_lowercase(),
-            "wait",
-            false,
-        ),
+        CellState::Loading {
+            message, tokens, ..
+        } => {
+            let meta = if *tokens > 0 {
+                format!("streaming · {tokens} tok")
+            } else {
+                message.to_ascii_lowercase()
+            };
+            (t.border_strong, None, meta, "wait", false)
+        }
         CellState::Ready {
             stats,
             features,
@@ -702,6 +715,23 @@ fn cell_card(s: &State, t: Tokens, cell: &Cell, index: usize, total: usize) -> E
         );
     }
 
+    if let Some(model) = &cell.model_name
+        && (!compact || s.llm_cfg.arena_enabled)
+    {
+        header = header.child(
+            el().px(4.0)
+                .py(1.0)
+                .radius(2.0)
+                .fill(t.bg_surface)
+                .border(1.0, t.border_subtle)
+                .child(
+                    text(truncate_str(model, 16))
+                        .font(FONT_META)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+
     if !compact {
         header = header.child(text(source_badge).font(FONT_META).color(t.text_muted));
     }
@@ -712,23 +742,57 @@ fn cell_card(s: &State, t: Tokens, cell: &Cell, index: usize, total: usize) -> E
             .h_full()
             .pixels_fit(&cell.pixels, SurfaceFit::Fit)
     } else {
-        let msg = match &cell.state {
-            CellState::Loading(m) => m.to_ascii_lowercase(),
-            CellState::Error { message, .. } => truncate_str(message, 90),
-            CellState::Ready { .. } => "rendering…".to_owned(),
-        };
-        col()
-            .w_full()
-            .h_full()
-            .center()
-            .padding(12.0)
-            .child(text(msg).font(FONT_CHIP).color(
-                if matches!(cell.state, CellState::Error { .. }) {
-                    t.danger
-                } else {
-                    t.text_muted
-                },
-            ))
+        match &cell.state {
+            CellState::Loading {
+                message,
+                stream_preview,
+                tokens,
+            } if !stream_preview.is_empty() => {
+                let tail: Vec<&str> = stream_preview.lines().rev().take(7).collect();
+                let snippet: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                col()
+                    .w_full()
+                    .h_full()
+                    .padding(10.0)
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                text(message.to_ascii_lowercase())
+                                    .font(FONT_META)
+                                    .color(t.text_secondary),
+                            )
+                            .child(
+                                text(format!("{tokens} tok"))
+                                    .font(FONT_META)
+                                    .color(t.text_primary),
+                            ),
+                    )
+                    .child(text(snippet).font(FONT_CODE).color(t.text_muted).w_full())
+            }
+            CellState::Loading { message, .. } => {
+                col().w_full().h_full().center().padding(12.0).child(
+                    text(message.to_ascii_lowercase())
+                        .font(FONT_CHIP)
+                        .color(t.text_muted),
+                )
+            }
+            CellState::Error { message, .. } => {
+                col().w_full().h_full().center().padding(12.0).child(
+                    text(truncate_str(message, 90))
+                        .font(FONT_CHIP)
+                        .color(t.danger),
+                )
+            }
+            CellState::Ready { .. } => col()
+                .w_full()
+                .h_full()
+                .center()
+                .padding(12.0)
+                .child(text("rendering…").font(FONT_CHIP).color(t.text_muted)),
+        }
     };
 
     let mut viewport = el()
@@ -995,6 +1059,66 @@ fn taste_panel(s: &State, t: Tokens) -> El {
             stick_bottom: false,
         });
 
+    // Named taste profiles selector + creator
+    let mut prof_chips = row().w_full().gap(4.0).flex_wrap();
+    for prof in &s.available_profiles {
+        let active = prof == &s.active_profile;
+        let name = prof.clone();
+        prof_chips = prof_chips.child(seg_btn(
+            format!("prof-{prof}"),
+            t,
+            prof.clone(),
+            active,
+            move |s| s.switch_profile(&name),
+        ));
+    }
+    let new_prof_input = text_input(&s.new_profile_edit, FONT_INPUT)
+        .key("new-profile-input")
+        .label("New taste profile name")
+        .placeholder("new profile (e.g. sci-fi)…", t.text_muted)
+        .color(t.text_primary)
+        .grow(1.0)
+        .shrink()
+        .min_w(80.0)
+        .h(22.0)
+        .px(6.0)
+        .py(2.0)
+        .center_y()
+        .radius(2.0)
+        .fill(t.bg_panel)
+        .border(1.0, t.border_subtle)
+        .focus_border(t.border_ink)
+        .on_edit(|s: &mut State| &mut s.new_profile_edit)
+        .on_submit(|s: &mut State, _| s.create_profile());
+
+    let profile_card = section_card(t)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .pb(6.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+                .child(text("PROFILES").font(FONT_SECTION).color(t.text_muted))
+                .child(
+                    text(s.active_profile.clone())
+                        .font(FONT_META)
+                        .color(t.text_primary),
+                ),
+        )
+        .child(prof_chips)
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(new_prof_input)
+                .child(seg_btn("prof-add", t, "+ add".to_owned(), false, |s| {
+                    s.create_profile();
+                })),
+        );
+    body = body.child(profile_card);
+
     let summary_head = row()
         .w_full()
         .justify_between()
@@ -1018,59 +1142,161 @@ fn taste_panel(s: &State, t: Tokens) -> El {
     let mut summary_card = section_card(t).child(summary_head);
     if s.taste.total_signals() == 0 {
         summary_card = summary_card.child(
-            text("Click a preferred shape to evolve, pin 2+ to breed crossover, or click × to reject and replace a slot. Every choice updates a Bradley-Terry model over 14 geometric & material features.")
+            text("Click a preferred shape to evolve, pin 2+ to breed crossover, or click × to reject and replace a slot. Every choice updates this profile's Bradley-Terry model over 14 features.")
                 .font(FONT_BODY)
                 .color(t.text_secondary)
-                .w_full(),
+                .w_full()
+                .wrap(),
         );
-        return body.child(summary_card);
+        body = body.child(summary_card);
+    } else {
+        summary_card = summary_card.child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("bradley-terry · 14 features")
+                        .font(FONT_META)
+                        .color(t.text_muted),
+                )
+                .child(
+                    row()
+                        .key("taste-reset")
+                        .h(22.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(2.0)
+                        .border(1.0, t.border_strong)
+                        .hover_fill(t.bg_elevated)
+                        .cursor(Cursor::Pointer)
+                        .child(s.icons.view(Icon::Delete, 10.0, t.danger))
+                        .child(text("reset").font(FONT_META).color(t.danger))
+                        .on_press(|s: &mut State| s.reset_taste()),
+                ),
+        );
+        body = body.child(summary_card);
+
+        let prefs = s.taste.top_preferred(6);
+        if !prefs.is_empty() {
+            let mut card = section_card(t).child(section_title(t, "FAVORING"));
+            for sig in prefs {
+                card = card.child(trait_bar(t, sig.label, sig.strength, t.inverted_bg));
+            }
+            body = body.child(card);
+        }
+
+        let avoids = s.taste.top_avoided(4);
+        if !avoids.is_empty() {
+            let mut card = section_card(t).child(section_title(t, "STEERING AWAY"));
+            for sig in avoids {
+                card = card.child(trait_bar(t, sig.label, sig.strength, t.border_strong));
+            }
+            body = body.child(card);
+        }
     }
 
-    summary_card = summary_card.child(
+    // Persistent shape stash gallery
+    let mut stash_card = section_card(t).child(
         row()
             .w_full()
             .justify_between()
             .center_y()
+            .pb(6.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+            .child(text("SHAPE STASH").font(FONT_SECTION).color(t.text_muted))
             .child(
-                text("bradley-terry · 14 features")
+                text(format!("{} saved", s.stash.items.len()))
                     .font(FONT_META)
-                    .color(t.text_muted),
-            )
-            .child(
-                row()
-                    .key("taste-reset")
-                    .h(22.0)
-                    .px(7.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(2.0)
-                    .border(1.0, t.border_strong)
-                    .hover_fill(t.bg_elevated)
-                    .cursor(Cursor::Pointer)
-                    .child(s.icons.view(Icon::Delete, 10.0, t.danger))
-                    .child(text("reset").font(FONT_META).color(t.danger))
-                    .on_press(|s: &mut State| s.reset_taste()),
+                    .color(t.text_secondary),
             ),
     );
-    body = body.child(summary_card);
-
-    let prefs = s.taste.top_preferred(6);
-    if !prefs.is_empty() {
-        let mut card = section_card(t).child(section_title(t, "FAVORING"));
-        for sig in prefs {
-            card = card.child(trait_bar(t, sig.label, sig.strength, t.inverted_bg));
+    if s.stash.items.is_empty() {
+        stash_card = stash_card.child(
+            text("Open any cell in Inspector and click `stash` to bookmark favorite shapes across sessions.")
+                .font(FONT_BODY)
+                .color(t.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        for item in s.stash.items.iter().rev().take(10) {
+            let id = item.id;
+            stash_card = stash_card.child(
+                col()
+                    .w_full()
+                    .px(7.0)
+                    .py(5.0)
+                    .gap(5.0)
+                    .radius(2.0)
+                    .fill(t.bg_panel)
+                    .border(1.0, t.border_subtle)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                text(truncate_str(&item.name, 26))
+                                    .font(FONT_CHIP)
+                                    .color(t.text_primary)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{}p · {}f",
+                                    item.stats.part_count, item.stats.faces
+                                ))
+                                .font(FONT_META)
+                                .color(t.text_muted),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(4.0)
+                            .center_y()
+                            .child(seg_btn(
+                                format!("stash-load-{id}"),
+                                t,
+                                "load".to_owned(),
+                                false,
+                                move |s| s.load_stashed(id),
+                            ))
+                            .child(seg_btn(
+                                format!("stash-evo-{id}"),
+                                t,
+                                "evolve".to_owned(),
+                                false,
+                                move |s| s.evolve_stashed(id),
+                            ))
+                            .child(seg_btn(
+                                format!("stash-cross-{id}"),
+                                t,
+                                "cross".to_owned(),
+                                false,
+                                move |s| s.cross_stashed(id),
+                            ))
+                            .child(spacer())
+                            .child(micro_icon(
+                                format!("stash-del-{id}"),
+                                s,
+                                t,
+                                Icon::Clear,
+                                false,
+                                true,
+                                move |s| s.remove_stashed(id),
+                            )),
+                    ),
+            );
         }
-        body = body.child(card);
     }
-
-    let avoids = s.taste.top_avoided(4);
-    if !avoids.is_empty() {
-        let mut card = section_card(t).child(section_title(t, "STEERING AWAY"));
-        for sig in avoids {
-            card = card.child(trait_bar(t, sig.label, sig.strength, t.border_strong));
-        }
-        body = body.child(card);
-    }
+    body = body.child(stash_card);
 
     if !s.taste.history.is_empty() {
         let mut card = section_card(t).child(section_title(t, "HISTORY"));
@@ -1179,17 +1405,38 @@ fn inspector_panel(s: &State, t: Tokens) -> El {
         )
         .child(
             row()
-                .key("insp-evolve")
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
+                .gap(5.0)
                 .center_y()
-                .radius(3.0)
-                .fill(t.inverted_bg)
-                .cursor(Cursor::Pointer)
-                .child(s.icons.view(Icon::Play, 10.0, t.inverted_fg))
-                .child(text("evolve").font(FONT_BTN).color(t.inverted_fg))
-                .on_press(move |s: &mut State| s.pick_winner(idx)),
+                .child(
+                    row()
+                        .key("insp-stash")
+                        .h(24.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(3.0)
+                        .fill(t.bg_surface)
+                        .border(1.0, t.border_subtle)
+                        .hover_border(t.border_strong)
+                        .cursor(Cursor::Pointer)
+                        .child(s.icons.view(Icon::Bookmark, 10.0, t.text_primary))
+                        .child(text("stash").font(FONT_BTN).color(t.text_primary))
+                        .on_press(move |s: &mut State| s.stash_cell(idx)),
+                )
+                .child(
+                    row()
+                        .key("insp-evolve")
+                        .h(24.0)
+                        .px(8.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(3.0)
+                        .fill(t.inverted_bg)
+                        .cursor(Cursor::Pointer)
+                        .child(s.icons.view(Icon::Play, 10.0, t.inverted_fg))
+                        .child(text("evolve").font(FONT_BTN).color(t.inverted_fg))
+                        .on_press(move |s: &mut State| s.pick_winner(idx)),
+                ),
         );
     body = body.child(head);
 
@@ -1203,7 +1450,11 @@ fn inspector_panel(s: &State, t: Tokens) -> El {
     {
         let mut geom_card = section_card(t)
             .child(section_title(t, "INVARIANTS"))
-            .child(kv_row(t, "source", source.badge()))
+            .child(kv_row(t, "source", source.badge()));
+        if let Some(m) = &cell.model_name {
+            geom_card = geom_card.child(kv_row(t, "model", m));
+        }
+        geom_card = geom_card
             .child(kv_row(t, "eval time", &format!("{elapsed_ms:.1} ms")))
             .child(kv_row(t, "parts", &stats.part_count.to_string()))
             .child(kv_row(
@@ -1586,6 +1837,107 @@ fn llm_panel(s: &State, t: Tokens) -> El {
         model_card = model_card.child(chips);
     }
     body = body.child(model_card);
+
+    // Multi-model Arena & persistent Leaderboard
+    let mut arena_card = section_card(t)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .pb(6.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+                .child(
+                    text("MULTI-MODEL ARENA")
+                        .font(FONT_SECTION)
+                        .color(t.text_muted),
+                )
+                .child(seg_btn(
+                    "llm-arena-toggle",
+                    t,
+                    if s.llm_cfg.arena_enabled { "on" } else { "off" }.to_owned(),
+                    s.llm_cfg.arena_enabled,
+                    |s| s.toggle_arena(),
+                )),
+        )
+        .child(
+            text(
+                "Round-robin cells across 2+ local models and rank winners from your taste picks.",
+            )
+            .font(FONT_BODY)
+            .color(t.text_secondary)
+            .w_full()
+            .wrap(),
+        );
+
+    if !s.detected_models.is_empty() {
+        let mut pool_chips = row().w_full().gap(4.0).flex_wrap();
+        for m in &s.detected_models {
+            let selected = s.llm_cfg.arena_models.iter().any(|x| x == m);
+            let name = m.clone();
+            pool_chips = pool_chips.child(seg_btn(
+                format!("arena-m-{m}"),
+                t,
+                m.clone(),
+                selected,
+                move |s| s.toggle_arena_model(name.clone()),
+            ));
+        }
+        arena_card = arena_card.child(pool_chips);
+    }
+
+    let ranked = s.arena.ranked();
+    if !ranked.is_empty() {
+        arena_card = arena_card.child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .pt(4.0)
+                .child(text("LEADERBOARD").font(FONT_SECTION).color(t.text_muted))
+                .child(
+                    text("reset")
+                        .font(FONT_META)
+                        .color(t.danger)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut State| s.reset_arena()),
+                ),
+        );
+        for (model, st) in ranked.into_iter().take(6) {
+            let wr = st
+                .win_rate()
+                .map_or_else(|| "—".to_owned(), |r| format!("{:.0}%", r * 100.0));
+            let score = format!(
+                "{}-{} ({wr}) · {:.1}s",
+                st.wins,
+                st.losses,
+                st.avg_ms() / 1000.0
+            );
+            arena_card = arena_card.child(
+                row()
+                    .w_full()
+                    .px(7.0)
+                    .py(4.0)
+                    .justify_between()
+                    .center_y()
+                    .gap(6.0)
+                    .radius(2.0)
+                    .fill(t.bg_panel)
+                    .border(1.0, t.border_subtle)
+                    .child(
+                        text(truncate_str(model, 17))
+                            .font(FONT_CHIP)
+                            .color(t.text_primary)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(text(score).font(FONT_META).color(t.text_secondary)),
+            );
+        }
+    }
+    body = body.child(arena_card);
 
     // Decoding options (GBNF, concurrency, repairs)
     let mut conc_row = row().gap(2.0);

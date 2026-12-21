@@ -14,7 +14,7 @@ mod ui;
 
 use engine::{ExecBackend, OrbitAngles, ViewMode};
 use icons::IconSet;
-use llm::{ApiKind, GenerationMode, LlmConfig, LlmStats};
+use llm::{ApiKind, ArenaLedger, ArenaRunOutcome, GenerationMode, LlmConfig, LlmStats};
 use rune::{
     App, AppSpec, Drag, Key, KeyEvent, MenuItem, Phase, Pixels, TextEdit, Titlebar, Tx, Waker,
 };
@@ -24,9 +24,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use synth::{Candidate, Genome, MutationTemp};
-use taste::{FeatureVec, SceneStats, TasteModel};
+use taste::{FeatureVec, SceneStats, ShapeStash, TasteModel};
 
 pub const MIN_GRID: usize = 1;
 pub const MAX_GRID: usize = 24;
@@ -108,7 +108,11 @@ impl CellSource {
 /// Lifecycle state of a single grid sub-window.
 #[derive(Debug, Clone)]
 pub enum CellState {
-    Loading(String),
+    Loading {
+        message: String,
+        stream_preview: String,
+        tokens: usize,
+    },
     Ready {
         script: String,
         stats: Box<SceneStats>,
@@ -130,6 +134,7 @@ pub struct Cell {
     pub id: u64,
     pub label: String,
     pub genome: Option<Genome>,
+    pub model_name: Option<String>,
     pub pinned: bool,
     pub state: CellState,
     pub pixels: Pixels,
@@ -141,13 +146,24 @@ pub struct Cell {
 }
 
 impl Cell {
-    fn loading(id: u64, label: String, genome: Option<Genome>, message: &str) -> Self {
+    fn loading(
+        id: u64,
+        label: String,
+        genome: Option<Genome>,
+        model_name: Option<String>,
+        message: &str,
+    ) -> Self {
         Self {
             id,
             label,
             genome,
+            model_name,
             pinned: false,
-            state: CellState::Loading(message.to_owned()),
+            state: CellState::Loading {
+                message: message.to_owned(),
+                stream_preview: String::new(),
+                tokens: 0,
+            },
             pixels: Pixels::new(),
             has_pixels: false,
             orbit: None,
@@ -171,7 +187,10 @@ impl Cell {
     pub fn script(&self) -> Option<&str> {
         match &self.state {
             CellState::Ready { script, .. } | CellState::Error { script, .. } => Some(script),
-            CellState::Loading(_) => None,
+            CellState::Loading { stream_preview, .. } if !stream_preview.is_empty() => {
+                Some(stream_preview)
+            }
+            CellState::Loading { .. } => None,
         }
     }
 }
@@ -190,6 +209,7 @@ struct GenSnapshot {
 struct CellSnapshot {
     label: String,
     genome: Option<Genome>,
+    model_name: Option<String>,
     pinned: bool,
     state: CellState,
     rgba: Option<(u32, u32, Vec<u8>)>,
@@ -211,6 +231,12 @@ enum WorkerMsg {
         batch_id: u64,
         index: usize,
         message: String,
+    },
+    CellStream {
+        batch_id: u64,
+        index: usize,
+        partial: String,
+        tokens: usize,
     },
     CellDone {
         batch_id: u64,
@@ -234,6 +260,7 @@ struct CellResult {
     mesh: Option<Arc<PolyMesh>>,
     elapsed_ms: f64,
     source: CellSource,
+    model_name: Option<String>,
     note: Option<String>,
     diagnostics: String,
 }
@@ -271,11 +298,14 @@ pub struct State {
     pub sync_orbit: bool,
     pub compare_ghost: bool,
     pub window_dims: (f32, f32),
+    pub last_rendered_dims: (usize, usize),
     pub temp: MutationTemp,
     pub llm_cfg: LlmConfig,
     pub llm_endpoint_edit: TextEdit,
     pub llm_model_edit: TextEdit,
     pub llm_stats: LlmStats,
+    pub arena: ArenaLedger,
+    pub arena_path: PathBuf,
     pub detected_models: Vec<String>,
     pub ollama_online: bool,
     pub cells: Vec<Cell>,
@@ -283,8 +313,15 @@ pub struct State {
     pub parent_genomes: Vec<Genome>,
     pub parent_scripts: Vec<String>,
     pub parent_mesh: Option<(Arc<PolyMesh>, SceneStats)>,
+    pub active_profile: String,
+    pub available_profiles: Vec<String>,
+    pub profiles_dir: PathBuf,
+    pub legacy_taste_path: PathBuf,
+    pub new_profile_edit: TextEdit,
     pub taste: TasteModel,
     pub taste_path: PathBuf,
+    pub stash: ShapeStash,
+    pub stash_path: PathBuf,
     pub drawer: DrawerTab,
     pub inspected_index: Option<usize>,
     pub inspector_code: TextEdit,
@@ -306,8 +343,16 @@ pub struct State {
 impl State {
     fn new() -> Self {
         let (tx_msg, rx_msg) = mpsc::channel();
-        let taste_path = TasteModel::default_path();
-        let taste = TasteModel::load_or_default(&taste_path);
+        let legacy_taste_path = TasteModel::default_path();
+        let profiles_dir = TasteModel::profiles_dir();
+        let active_profile = "default".to_owned();
+        let (taste, taste_path) =
+            TasteModel::load_profile(&profiles_dir, &legacy_taste_path, &active_profile);
+        let available_profiles = TasteModel::list_profiles(&profiles_dir);
+        let stash_path = ShapeStash::default_path();
+        let stash = ShapeStash::load_or_default(&stash_path);
+        let arena_path = ArenaLedger::default_path();
+        let arena = ArenaLedger::load_or_default(&arena_path);
         let cli_bin = engine::detect_cli_binary();
         let llm_cfg = LlmConfig::default();
         let seed_counter = SystemTime::now()
@@ -336,11 +381,14 @@ impl State {
             sync_orbit: false,
             compare_ghost: false,
             window_dims: (1360.0, 860.0),
+            last_rendered_dims: (0, 0),
             temp: MutationTemp::Balanced,
             llm_cfg,
             llm_endpoint_edit,
             llm_model_edit,
             llm_stats: LlmStats::default(),
+            arena,
+            arena_path,
             detected_models: Vec::new(),
             ollama_online: false,
             cells: Vec::new(),
@@ -348,8 +396,15 @@ impl State {
             parent_genomes: Vec::new(),
             parent_scripts: Vec::new(),
             parent_mesh: None,
+            active_profile,
+            available_profiles,
+            profiles_dir,
+            legacy_taste_path,
+            new_profile_edit: TextEdit::new(""),
             taste,
             taste_path,
+            stash,
+            stash_path,
             drawer: DrawerTab::Closed,
             inspected_index: None,
             inspector_code: TextEdit::new(""),
@@ -477,6 +532,30 @@ impl State {
         };
     }
 
+    /// Handle real-time window resize via `El::on_layout` on the root shell, re-rendering
+    /// ready cells cleanly when target aspect/resolution shifts meaningfully.
+    pub fn handle_window_layout(&mut self, w: f32, h: f32) {
+        if self.is_headless || w < 240.0 || h < 180.0 {
+            return;
+        }
+        if (w - self.window_dims.0).abs() < 24.0 && (h - self.window_dims.1).abs() < 24.0 {
+            return;
+        }
+        self.window_dims = (w, h);
+        let next_dims = self.render_dims();
+        let (pw, ph) = self.last_rendered_dims;
+        let shifted = pw == 0
+            || ph == 0
+            || (next_dims.0 as f32 - pw as f32).abs() / pw as f32 > 0.12
+            || (next_dims.1 as f32 - ph as f32).abs() / ph as f32 > 0.12;
+        if shifted && !self.cells.is_empty() {
+            self.last_rendered_dims = next_dims;
+            for i in 0..self.cells.len() {
+                self.rerender_cell(i, next_dims);
+            }
+        }
+    }
+
     /// True if any text field currently holds keyboard focus.
     #[must_use]
     pub fn any_input_focused(&self) -> bool {
@@ -484,6 +563,251 @@ impl State {
             || self.inspector_code.focused
             || self.llm_endpoint_edit.focused
             || self.llm_model_edit.focused
+            || self.new_profile_edit.focused
+    }
+
+    /// Switch the active named taste profile (auto-saving the current profile first).
+    pub fn switch_profile(&mut self, name: &str) {
+        let slug = TasteModel::sanitize_profile_name(name);
+        if slug == self.active_profile {
+            return;
+        }
+        if !self.is_headless && self.taste.total_signals() > 0 {
+            let _ = self.taste.save(&self.taste_path);
+        }
+        let (loaded, path) =
+            TasteModel::load_profile(&self.profiles_dir, &self.legacy_taste_path, &slug);
+        self.taste = loaded;
+        self.taste_path = path;
+        self.active_profile = slug.clone();
+        if !self.available_profiles.iter().any(|p| p == &slug) {
+            self.available_profiles.push(slug.clone());
+            self.available_profiles[1..].sort();
+        }
+        self.status = format!(
+            "switched taste profile → {slug} ({} picks, {} rejects)",
+            self.taste.total_picks, self.taste.total_rejects
+        );
+    }
+
+    /// Create and switch to a new named taste profile from `new_profile_edit`.
+    pub fn create_profile(&mut self) {
+        let raw = self.new_profile_edit.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        let slug = TasteModel::sanitize_profile_name(&raw);
+        self.new_profile_edit = TextEdit::new("");
+        self.switch_profile(&slug);
+        if !self.is_headless {
+            let _ = self.taste.save(&self.taste_path);
+            self.available_profiles = TasteModel::list_profiles(&self.profiles_dir);
+        }
+        self.status = format!("created taste profile \"{slug}\".");
+    }
+
+    /// Bookmark cell `index` into the persistent shape stash.
+    pub fn stash_cell(&mut self, index: usize) {
+        let Some(cell) = self.cells.get(index) else {
+            return;
+        };
+        let (script, stats, features, label) = match &cell.state {
+            CellState::Ready {
+                script,
+                stats,
+                features,
+                ..
+            } => (script.clone(), **stats, **features, cell.label.clone()),
+            _ => return,
+        };
+        let id = self
+            .stash
+            .add(&self.active_prompt, &label, script, stats, features);
+        if !self.is_headless
+            && let Err(err) = self.stash.save(&self.stash_path)
+        {
+            self.status = format!("stashed #{id} (save warning: {err})");
+            return;
+        }
+        self.status = format!(
+            "stashed cell {:02} ({label}) — {} saved in stash",
+            index + 1,
+            self.stash.items.len()
+        );
+    }
+
+    /// Load a stashed shape into the inspected cell (or cell 0) and open the Inspector.
+    pub fn load_stashed(&mut self, id: u64) {
+        let Some(item) = self.stash.get(id).cloned() else {
+            return;
+        };
+        if self.cells.is_empty() {
+            self.spawn_batch(self.grid_count);
+        }
+        let target = self
+            .inspected_index
+            .filter(|&i| i < self.cells.len())
+            .unwrap_or(0);
+        let view = self.cells[target].effective_view(self.view_mode);
+        let dims = self.render_dims();
+        match engine::eval_and_render(
+            &item.script,
+            self.backend,
+            self.cli_bin.as_deref(),
+            view,
+            None,
+            dims,
+        ) {
+            Ok(out) => {
+                let features = FeatureVec::extract(&out.stats, &out.script);
+                let mut tinted = out.rgba.clone();
+                engine::recolor_studio_bg(
+                    &mut tinted,
+                    out.width,
+                    out.height,
+                    self.theme.viewport_bg_srgb(),
+                );
+                let cell = &mut self.cells[target];
+                cell.label = item.label.clone();
+                cell.genome = None;
+                cell.orbit = None;
+                cell.apply_pixels(out.width, out.height, tinted);
+                if let Some(slot) = self.cell_rgba_cache.get_mut(target) {
+                    *slot = Some((out.width, out.height, out.rgba));
+                }
+                cell.state = CellState::Ready {
+                    script: out.script,
+                    stats: Box::new(out.stats),
+                    features: Box::new(features),
+                    mesh: out.mesh,
+                    elapsed_ms: out.elapsed_ms,
+                    source: CellSource::Edited,
+                    note: None,
+                    diagnostics: out.diagnostics,
+                };
+                self.inspected_index = Some(target);
+                self.drawer = DrawerTab::Inspector;
+                self.sync_inspector_editor();
+                self.status = format!(
+                    "loaded stashed \"{}\" into cell {:02}.",
+                    item.name,
+                    target + 1
+                );
+            }
+            Err(err) => {
+                self.status = format!("load stash failed: {err}");
+            }
+        }
+    }
+
+    /// Evolve a fresh generation directly from a stashed shape.
+    pub fn evolve_stashed(&mut self, id: u64) {
+        let Some(item) = self.stash.get(id).cloned() else {
+            return;
+        };
+        if !self.cells.is_empty() {
+            self.push_undo();
+        }
+        self.active_prompt = item.prompt.clone();
+        self.prompt_input = TextEdit::new(&item.prompt);
+        self.generation += 1;
+        self.parent_genomes.clear();
+        self.parent_scripts = vec![item.script.clone()];
+        self.parent_mesh = None;
+        let count = self.grid_count;
+        self.spawn_batch(count);
+        self.status = format!(
+            "evolving {} variations from stashed \"{}\" (gen {})",
+            count, item.name, self.generation
+        );
+    }
+
+    /// Breed a crossover generation between a stashed shape and pinned cells (or cell 0).
+    pub fn cross_stashed(&mut self, id: u64) {
+        let Some(item) = self.stash.get(id).cloned() else {
+            return;
+        };
+        let mut parents = vec![item.script.clone()];
+        for cell in &self.cells {
+            if cell.pinned
+                && let CellState::Ready { script, .. } = &cell.state
+            {
+                parents.push(script.clone());
+            }
+        }
+        if parents.len() < 2
+            && let Some(first) = self.cells.first().and_then(Cell::script)
+        {
+            parents.push(first.to_owned());
+        }
+        if parents.len() < 2 {
+            self.evolve_stashed(id);
+            return;
+        }
+        if !self.cells.is_empty() {
+            self.push_undo();
+        }
+        self.generation += 1;
+        self.parent_genomes.clear();
+        self.parent_scripts = parents;
+        self.parent_mesh = None;
+        let count = self.grid_count;
+        self.spawn_batch(count);
+        self.status = format!(
+            "crossing stashed \"{}\" with current grid → {} variations (gen {})",
+            item.name, count, self.generation
+        );
+    }
+
+    /// Remove a shape from the persistent stash.
+    pub fn remove_stashed(&mut self, id: u64) {
+        if self.stash.remove(id) {
+            if !self.is_headless {
+                let _ = self.stash.save(&self.stash_path);
+            }
+            self.status = "removed shape from stash.".to_owned();
+        }
+    }
+
+    /// Toggle multi-model Arena mode (round-robins cells across 2+ local models).
+    pub fn toggle_arena(&mut self) {
+        self.llm_cfg.arena_enabled = !self.llm_cfg.arena_enabled;
+        if self.llm_cfg.arena_enabled && self.llm_cfg.arena_models.len() < 2 {
+            self.llm_cfg.arena_models = self.detected_models.iter().take(4).cloned().collect();
+        }
+        let pool_len = self.llm_cfg.active_arena_pool(&self.detected_models).len();
+        self.status = if self.llm_cfg.arena_enabled {
+            if pool_len >= 2 {
+                format!(
+                    "arena on — comparing {pool_len} local models head-to-head across the grid."
+                )
+            } else {
+                "arena on — pull or select at least 2 local models to compare head-to-head."
+                    .to_owned()
+            }
+        } else {
+            "arena off — using single active local model.".to_owned()
+        };
+    }
+
+    /// Toggle whether `model` participates in the multi-model Arena pool.
+    pub fn toggle_arena_model(&mut self, model: String) {
+        if let Some(pos) = self.llm_cfg.arena_models.iter().position(|m| m == &model) {
+            self.llm_cfg.arena_models.remove(pos);
+        } else {
+            self.llm_cfg.arena_models.push(model);
+        }
+        let n = self.llm_cfg.arena_models.len();
+        self.status = format!("arena pool: {n} model(s) selected.");
+    }
+
+    /// Clear all persistent Arena leaderboard stats.
+    pub fn reset_arena(&mut self) {
+        self.arena.reset();
+        if !self.is_headless {
+            let _ = self.arena.save(&self.arena_path);
+        }
+        self.status = "arena leaderboard reset.".to_owned();
     }
 
     /// Count of currently pinned cells in the grid.
@@ -602,6 +926,7 @@ impl State {
                 self.sync_inspector_editor();
             }
             let dims = self.render_dims();
+            self.last_rendered_dims = dims;
             for i in 0..self.cells.len() {
                 self.rerender_cell(i, dims);
             }
@@ -610,6 +935,7 @@ impl State {
         }
 
         let dims = self.render_dims();
+        self.last_rendered_dims = dims;
         for i in 0..self.cells.len() {
             self.rerender_cell(i, dims);
         }
@@ -656,6 +982,8 @@ impl State {
         let mut labels = Vec::new();
         let mut loser_feats = Vec::new();
 
+        let mut winner_models: Vec<String> = Vec::new();
+        let mut loser_models: Vec<String> = Vec::new();
         for cell in &self.cells {
             if let CellState::Ready {
                 script,
@@ -669,6 +997,9 @@ impl State {
                     winner_feats.push(**features);
                     winner_scripts.push(script.clone());
                     labels.push(cell.label.clone());
+                    if let Some(m) = &cell.model_name {
+                        winner_models.push(m.clone());
+                    }
                     if first_parent_mesh.is_none()
                         && let Some(m) = mesh
                     {
@@ -679,6 +1010,9 @@ impl State {
                     }
                 } else {
                     loser_feats.push(**features);
+                    if let Some(m) = &cell.model_name {
+                        loser_models.push(m.clone());
+                    }
                 }
             }
         }
@@ -697,6 +1031,14 @@ impl State {
             &self.active_prompt,
             &summary,
         );
+        if !winner_models.is_empty() && !loser_models.is_empty() {
+            let wm: Vec<&str> = winner_models.iter().map(String::as_str).collect();
+            let lm: Vec<&str> = loser_models.iter().map(String::as_str).collect();
+            self.arena.record_matchup(&wm, &lm);
+            if !self.is_headless {
+                let _ = self.arena.save(&self.arena_path);
+            }
+        }
         if !self.is_headless
             && let Err(err) = self.taste.save(&self.taste_path)
         {
@@ -778,21 +1120,35 @@ impl State {
             .to_owned(),
         };
         let loading_msg = match self.mode {
-            GenerationMode::Parametric => "rendering…",
-            GenerationMode::LocalLlm => "prompting llm…",
+            GenerationMode::Parametric => "rendering…".to_owned(),
+            GenerationMode::LocalLlm => "streaming…".to_owned(),
         };
         let genome_opt = if self.parent_genomes.is_empty() && !self.parent_scripts.is_empty() {
             None
         } else {
             Some(cand.genome)
         };
-        self.cells[index] = Cell::loading(id, directive.clone(), genome_opt, loading_msg);
+        let mut llm_cfg = self.llm_cfg.clone();
+        llm_cfg.temperature = self.temp.llm_temp();
+        let model_name = if self.mode == GenerationMode::LocalLlm {
+            if let Some(arena_m) = self
+                .llm_cfg
+                .arena_model_for_slot(index, &self.detected_models)
+            {
+                llm_cfg.model = arena_m.clone();
+                Some(arena_m)
+            } else {
+                Some(llm_cfg.model.clone())
+            }
+        } else {
+            None
+        };
+        self.cells[index] =
+            Cell::loading(id, directive.clone(), genome_opt, model_name, &loading_msg);
         if let Some(slot) = self.cell_rgba_cache.get_mut(index) {
             *slot = None;
         }
 
-        let mut llm_cfg = self.llm_cfg.clone();
-        llm_cfg.temperature = self.temp.llm_temp();
         let job = CellJob {
             batch_id,
             index,
@@ -843,23 +1199,30 @@ impl State {
         let Some(winner_cell) = self.cells.get(index) else {
             return;
         };
-        let (winner_script, winner_features, winner_label, winner_genome, winner_mesh) =
-            match &winner_cell.state {
-                CellState::Ready {
-                    script,
-                    features,
-                    mesh,
-                    stats,
-                    ..
-                } => (
-                    script.clone(),
-                    **features,
-                    winner_cell.label.clone(),
-                    winner_cell.genome,
-                    mesh.as_ref().map(|m| (Arc::clone(m), **stats)),
-                ),
-                CellState::Loading(_) | CellState::Error { .. } => return,
-            };
+        let (
+            winner_script,
+            winner_features,
+            winner_label,
+            winner_genome,
+            winner_mesh,
+            winner_model,
+        ) = match &winner_cell.state {
+            CellState::Ready {
+                script,
+                features,
+                mesh,
+                stats,
+                ..
+            } => (
+                script.clone(),
+                **features,
+                winner_cell.label.clone(),
+                winner_cell.genome,
+                mesh.as_ref().map(|m| (Arc::clone(m), **stats)),
+                winner_cell.model_name.clone(),
+            ),
+            CellState::Loading { .. } | CellState::Error { .. } => return,
+        };
 
         let losers: Vec<FeatureVec> = self
             .cells
@@ -869,6 +1232,17 @@ impl State {
             .filter_map(|(_, c)| match &c.state {
                 CellState::Ready { features, .. } => Some(**features),
                 _ => None,
+            })
+            .collect();
+        let loser_models: Vec<String> = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, c)| {
+                matches!(c.state, CellState::Ready { .. })
+                    .then(|| c.model_name.clone())
+                    .flatten()
             })
             .collect();
         let loser_refs: Vec<&FeatureVec> = losers.iter().collect();
@@ -885,6 +1259,15 @@ impl State {
                 && let Err(err) = self.taste.save(&self.taste_path)
             {
                 self.status = format!("picked {:02} (taste save warning: {err})", index + 1);
+            }
+        }
+        if let Some(wm) = &winner_model
+            && !loser_models.is_empty()
+        {
+            let lm: Vec<&str> = loser_models.iter().map(String::as_str).collect();
+            self.arena.record_matchup(&[wm.as_str()], &lm);
+            if !self.is_headless {
+                let _ = self.arena.save(&self.arena_path);
             }
         }
 
@@ -964,10 +1347,12 @@ impl State {
         let start_index = self.cells.len();
         let batch_id = self.batch_id;
         let render_dims = self.render_dims();
-        let mut llm_cfg = self.llm_cfg.clone();
-        llm_cfg.temperature = self.temp.llm_temp();
+        self.last_rendered_dims = render_dims;
+        let mut base_llm_cfg = self.llm_cfg.clone();
+        base_llm_cfg.temperature = self.temp.llm_temp();
         let has_parent = !self.parent_scripts.is_empty();
         let from_custom_script = self.parent_genomes.is_empty() && has_parent;
+        let arena_pool_len = self.llm_cfg.active_arena_pool(&self.detected_models).len();
 
         let mut jobs = VecDeque::with_capacity(candidates.len());
         for (offset, cand) in candidates.into_iter().enumerate() {
@@ -979,9 +1364,26 @@ impl State {
                     llm::directive_for(index, self.generation, has_parent).to_owned()
                 }
             };
+            let mut job_llm_cfg = base_llm_cfg.clone();
+            let model_name = if self.mode == GenerationMode::LocalLlm {
+                if let Some(arena_m) = self
+                    .llm_cfg
+                    .arena_model_for_slot(index, &self.detected_models)
+                {
+                    job_llm_cfg.model = arena_m.clone();
+                    Some(arena_m)
+                } else {
+                    Some(job_llm_cfg.model.clone())
+                }
+            } else {
+                None
+            };
             let loading_msg = match self.mode {
-                GenerationMode::Parametric => "rendering…",
-                GenerationMode::LocalLlm => "prompting llm…",
+                GenerationMode::Parametric => "rendering…".to_owned(),
+                GenerationMode::LocalLlm => match &model_name {
+                    Some(m) => format!("streaming {m}…"),
+                    None => "streaming llm…".to_owned(),
+                },
             };
             let genome_opt = if from_custom_script {
                 None
@@ -992,7 +1394,8 @@ impl State {
                 id,
                 directive.clone(),
                 genome_opt,
-                loading_msg,
+                model_name,
+                &loading_msg,
             ));
             self.cell_rgba_cache.push(None);
             let job_seed = self.next_seed();
@@ -1006,7 +1409,7 @@ impl State {
                 mode: self.mode,
                 backend: self.backend,
                 cli_bin: self.cli_bin.clone(),
-                llm_cfg: llm_cfg.clone(),
+                llm_cfg: job_llm_cfg,
                 taste: self.taste.clone(),
                 view: self.view_mode,
                 render_dims,
@@ -1024,10 +1427,18 @@ impl State {
                         self.active_prompt
                     )
                 }
-                GenerationMode::LocalLlm => format!(
-                    "generating {job_count} variations via {}…",
-                    self.llm_cfg.model
-                ),
+                GenerationMode::LocalLlm => {
+                    if self.llm_cfg.arena_enabled && arena_pool_len >= 2 {
+                        format!(
+                            "arena: streaming {job_count} variations across {arena_pool_len} models…"
+                        )
+                    } else {
+                        format!(
+                            "streaming {job_count} variations via {}…",
+                            self.llm_cfg.model
+                        )
+                    }
+                }
             };
         }
 
@@ -1103,17 +1514,41 @@ impl State {
                     CellSource::LocalLlm => {
                         self.llm_stats.ok_first_pass += 1;
                         self.llm_stats.total_ms += res.elapsed_ms;
+                        if let Some(m) = &res.model_name {
+                            self.arena
+                                .record_run(m, ArenaRunOutcome::FirstPass, res.elapsed_ms);
+                            if !self.is_headless {
+                                let _ = self.arena.save(&self.arena_path);
+                            }
+                        }
                     }
                     CellSource::LlmRepaired => {
                         self.llm_stats.repaired += 1;
                         self.llm_stats.total_ms += res.elapsed_ms;
+                        if let Some(m) = &res.model_name {
+                            self.arena
+                                .record_run(m, ArenaRunOutcome::Repaired, res.elapsed_ms);
+                            if !self.is_headless {
+                                let _ = self.arena.save(&self.arena_path);
+                            }
+                        }
                     }
                     CellSource::LlmFallback => {
                         self.llm_stats.fallbacks += 1;
                         self.llm_stats.total_ms += res.elapsed_ms;
                         self.llm_stats.last_error = res.note.clone();
+                        if let Some(m) = &res.model_name {
+                            self.arena
+                                .record_run(m, ArenaRunOutcome::Fallback, res.elapsed_ms);
+                            if !self.is_headless {
+                                let _ = self.arena.save(&self.arena_path);
+                            }
+                        }
                     }
                     CellSource::Parametric | CellSource::Edited => {}
+                }
+                if res.model_name.is_some() {
+                    cell.model_name = res.model_name;
                 }
                 // LLM-authored scripts have their own topology, so evolve from script text rather than dummy genome.
                 if matches!(res.source, CellSource::LocalLlm | CellSource::LlmRepaired) {
@@ -1525,6 +1960,7 @@ impl State {
         let is_open = self.drawer != DrawerTab::Closed;
         if was_open != is_open && !self.cells.is_empty() {
             let dims = self.render_dims();
+            self.last_rendered_dims = dims;
             for i in 0..self.cells.len() {
                 self.rerender_cell(i, dims);
             }
@@ -1573,6 +2009,7 @@ impl State {
             .map(|(i, c)| CellSnapshot {
                 label: c.label.clone(),
                 genome: c.genome,
+                model_name: c.model_name.clone(),
                 pinned: c.pinned,
                 state: c.state.clone(),
                 rgba: self.cell_rgba_cache.get(i).cloned().flatten(),
@@ -1623,6 +2060,7 @@ impl State {
                 id,
                 label: cs.label,
                 genome: cs.genome,
+                model_name: cs.model_name,
                 pinned: cs.pinned,
                 state: cs.state,
                 pixels: Pixels::new(),
@@ -1658,9 +2096,32 @@ impl State {
                 } => {
                     if batch_id == self.batch_id
                         && let Some(cell) = self.cells.get_mut(index)
-                        && matches!(cell.state, CellState::Loading(_))
+                        && let CellState::Loading {
+                            message: msg_slot, ..
+                        } = &mut cell.state
                     {
-                        cell.state = CellState::Loading(message);
+                        *msg_slot = message;
+                    }
+                }
+                WorkerMsg::CellStream {
+                    batch_id,
+                    index,
+                    partial,
+                    tokens,
+                } => {
+                    if batch_id == self.batch_id
+                        && let Some(cell) = self.cells.get_mut(index)
+                        && let CellState::Loading {
+                            stream_preview,
+                            tokens: tok_slot,
+                            ..
+                        } = &mut cell.state
+                    {
+                        *stream_preview = partial;
+                        *tok_slot = tokens;
+                        if self.inspected_index == Some(index) && !self.inspector_code.focused {
+                            self.inspector_code = TextEdit::new(stream_preview.as_str());
+                        }
                     }
                 }
                 WorkerMsg::CellDone {
@@ -1723,6 +2184,18 @@ impl StatusReporter {
             w();
         }
     }
+
+    fn send_stream(&self, partial: String, tokens: usize) {
+        let _ = self.tx.send(WorkerMsg::CellStream {
+            batch_id: self.batch_id,
+            index: self.index,
+            partial,
+            tokens,
+        });
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
 }
 
 fn run_job_sync(
@@ -1748,6 +2221,7 @@ fn run_job_sync(
                     mesh: out.mesh,
                     elapsed_ms: out.elapsed_ms,
                     source: CellSource::Parametric,
+                    model_name: None,
                     note: None,
                     diagnostics: out.diagnostics,
                 }),
@@ -1755,13 +2229,27 @@ fn run_job_sync(
             }
         }
         GenerationMode::LocalLlm => {
-            let t0 = std::time::Instant::now();
+            let t0 = Instant::now();
+            let model_used = job.llm_cfg.model.clone();
             let mut last_err = String::new();
             let anchor = job
                 .parent_scripts
                 .is_empty()
                 .then_some(job.fallback_script.as_str());
-            let mut attempt_script = match llm::generate_script(
+            let mut stream_buf = String::new();
+            let mut stream_toks = 0usize;
+            let mut last_emit = Instant::now();
+            let mut on_chunk = |delta: &str| {
+                stream_buf.push_str(delta);
+                stream_toks += 1;
+                if let Some(r) = reporter
+                    && (stream_toks <= 2 || last_emit.elapsed() >= Duration::from_millis(80))
+                {
+                    r.send_stream(stream_buf.clone(), stream_toks);
+                    last_emit = Instant::now();
+                }
+            };
+            let mut attempt_script = match llm::generate_script_streaming(
                 &job.llm_cfg,
                 &job.prompt,
                 &job.directive,
@@ -1769,8 +2257,14 @@ fn run_job_sync(
                 anchor,
                 &job.taste,
                 job.seed,
+                &mut on_chunk,
             ) {
-                Ok(s) => Some(s),
+                Ok(s) => {
+                    if let Some(r) = reporter {
+                        r.send_stream(s.clone(), stream_toks);
+                    }
+                    Some(s)
+                }
                 Err(err) => {
                     last_err = err;
                     None
@@ -1808,6 +2302,7 @@ fn run_job_sync(
                             } else {
                                 CellSource::LlmRepaired
                             },
+                            model_name: Some(model_used),
                             note: (repairs > 0).then(|| format!("repaired in {repairs} pass(es)")),
                             diagnostics: out.diagnostics,
                         });
@@ -1819,11 +2314,25 @@ fn run_job_sync(
                             if let Some(r) = reporter {
                                 r.send(format!("repairing {repairs}/{}…", job.llm_cfg.max_repairs));
                             }
-                            match llm::repair_script(
+                            let mut fix_buf = String::new();
+                            let mut fix_toks = 0usize;
+                            let mut fix_emit = Instant::now();
+                            let mut on_fix_chunk = |delta: &str| {
+                                fix_buf.push_str(delta);
+                                fix_toks += 1;
+                                if let Some(r) = reporter
+                                    && fix_emit.elapsed() >= Duration::from_millis(80)
+                                {
+                                    r.send_stream(fix_buf.clone(), fix_toks);
+                                    fix_emit = Instant::now();
+                                }
+                            };
+                            match llm::repair_script_streaming(
                                 &job.llm_cfg,
                                 &script,
                                 &err,
                                 job.seed.wrapping_add(repairs as u64),
+                                &mut on_fix_chunk,
                             ) {
                                 Ok(fixed) => attempt_script = Some(fixed),
                                 Err(repair_err) => last_err = repair_err,
@@ -1851,6 +2360,7 @@ fn run_job_sync(
                     mesh: out.mesh,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     source: CellSource::LlmFallback,
+                    model_name: Some(model_used),
                     note: Some(format!("llm fallback: {last_err}")),
                     diagnostics: out.diagnostics,
                 }),
@@ -1942,10 +2452,18 @@ fn scene_grid10(s: &mut State) {
 
 fn scene_taste(s: &mut State) {
     scene_grid10(s);
+    s.available_profiles = vec![
+        "default".to_owned(),
+        "sci-fi".to_owned(),
+        "furniture".to_owned(),
+    ];
     s.pick_winner(0);
     s.pick_winner(2);
     s.reject_cell(9);
     s.pick_winner(1);
+    s.stash.items.clear();
+    s.stash_cell(0);
+    s.stash_cell(3);
     s.drawer = DrawerTab::Taste;
 }
 
@@ -1965,10 +2483,30 @@ fn scene_llm(s: &mut State) {
     s.detected_models = vec!["qwen2.5:3b".to_owned(), "qwen2.5-coder:7b".to_owned()];
     s.llm_cfg.model = "qwen2.5:3b".to_owned();
     s.llm_model_edit = TextEdit::new("qwen2.5:3b");
+    s.llm_cfg.arena_enabled = true;
+    s.llm_cfg.arena_models = s.detected_models.clone();
     s.llm_stats.ok_first_pass = 4;
     s.llm_stats.repaired = 2;
     s.llm_stats.total_ms = 51_400.0;
+    s.arena.reset();
+    s.arena
+        .record_run("qwen2.5-coder:7b", ArenaRunOutcome::FirstPass, 6_800.0);
+    s.arena
+        .record_run("qwen2.5-coder:7b", ArenaRunOutcome::FirstPass, 7_200.0);
+    s.arena
+        .record_run("qwen2.5:3b", ArenaRunOutcome::FirstPass, 4_100.0);
+    s.arena
+        .record_run("qwen2.5:3b", ArenaRunOutcome::Repaired, 8_900.0);
+    s.arena
+        .record_matchup(&["qwen2.5-coder:7b"], &["qwen2.5:3b"]);
+    s.arena
+        .record_matchup(&["qwen2.5-coder:7b"], &["qwen2.5:3b"]);
+    s.arena
+        .record_matchup(&["qwen2.5:3b"], &["qwen2.5-coder:7b"]);
     s.spawn_batch(6);
+    for (i, cell) in s.cells.iter_mut().enumerate() {
+        cell.model_name = Some(s.detected_models[i % s.detected_models.len()].clone());
+    }
     s.toggle_pin(0);
     s.toggle_pin(3);
     s.drawer = DrawerTab::Llm;

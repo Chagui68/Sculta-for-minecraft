@@ -5,6 +5,10 @@
 
 use crate::taste::TasteModel;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
@@ -75,6 +79,10 @@ pub struct LlmConfig {
     pub concurrency: usize,
     /// Send `sculta_lang::SPEC_PIPE_GBNF` in `"grammar"` (supported by `llama-server` / vLLM).
     pub use_gbnf: bool,
+    /// When enabled with 2+ models, round-robin cells across models and score picks on the Arena leaderboard.
+    pub arena_enabled: bool,
+    /// Explicit set of models selected for multi-model Arena runs.
+    pub arena_models: Vec<String>,
 }
 
 impl Default for LlmConfig {
@@ -99,8 +107,166 @@ impl Default for LlmConfig {
             max_repairs: 2,
             concurrency,
             use_gbnf,
+            arena_enabled: false,
+            arena_models: Vec::new(),
         }
     }
+}
+
+impl LlmConfig {
+    /// Return the active Arena model pool (at least 2 models required to run Arena).
+    #[must_use]
+    pub fn active_arena_pool<'a>(&'a self, detected: &'a [String]) -> &'a [String] {
+        if self.arena_models.len() >= 2 {
+            &self.arena_models
+        } else if detected.len() >= 2 {
+            detected
+        } else {
+            &[]
+        }
+    }
+
+    /// Resolve which model should run for grid slot `index` (returning `Some(model)` when Arena is active).
+    #[must_use]
+    pub fn arena_model_for_slot(&self, index: usize, detected: &[String]) -> Option<String> {
+        if !self.arena_enabled {
+            return None;
+        }
+        let pool = self.active_arena_pool(detected);
+        if pool.len() < 2 {
+            return None;
+        }
+        Some(pool[index % pool.len()].clone())
+    }
+}
+
+/// Persistent per-model Arena metrics across sessions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArenaModelStats {
+    pub wins: u64,
+    pub losses: u64,
+    pub first_pass: u64,
+    pub repaired: u64,
+    pub fallbacks: u64,
+    pub total_ms: f64,
+}
+
+impl ArenaModelStats {
+    #[must_use]
+    pub fn total_runs(&self) -> u64 {
+        self.first_pass + self.repaired + self.fallbacks
+    }
+
+    #[must_use]
+    pub fn avg_ms(&self) -> f64 {
+        let n = self.total_runs();
+        if n == 0 {
+            0.0
+        } else {
+            self.total_ms / n as f64
+        }
+    }
+
+    #[must_use]
+    pub fn win_rate(&self) -> Option<f64> {
+        let total = self.wins + self.losses;
+        (total > 0).then(|| self.wins as f64 / total as f64)
+    }
+}
+
+/// Persistent multi-model Arena leaderboard (`arena.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArenaLedger {
+    pub models: BTreeMap<String, ArenaModelStats>,
+}
+
+impl ArenaLedger {
+    #[must_use]
+    pub fn default_path() -> PathBuf {
+        TasteModel::data_dir().join("arena.json")
+    }
+
+    #[must_use]
+    pub fn load_or_default(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Persist the Arena ledger as formatted JSON.
+    ///
+    /// # Errors
+    /// Returns an error string if the directory or file cannot be written.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create arena dir {}: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("serialize arena ledger: {e}"))?;
+        fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// Record a completed LLM cell generation outcome for `model`.
+    pub fn record_run(&mut self, model: &str, outcome: ArenaRunOutcome, elapsed_ms: f64) {
+        let entry = self.models.entry(model.to_owned()).or_default();
+        match outcome {
+            ArenaRunOutcome::FirstPass => entry.first_pass += 1,
+            ArenaRunOutcome::Repaired => entry.repaired += 1,
+            ArenaRunOutcome::Fallback => entry.fallbacks += 1,
+        }
+        entry.total_ms += elapsed_ms;
+    }
+
+    /// Record a user pick matchup between winning model(s) and losing sibling model(s).
+    /// Only counts cross-model comparisons (when at least one loser came from a different model).
+    pub fn record_matchup(&mut self, winners: &[&str], losers: &[&str]) {
+        if winners.is_empty() || losers.is_empty() {
+            return;
+        }
+        for &w in winners {
+            let distinct_losers = losers.iter().filter(|&&l| l != w).count();
+            if distinct_losers > 0 {
+                self.models.entry(w.to_owned()).or_default().wins += 1;
+            }
+        }
+        for &l in losers {
+            let distinct_winners = winners.iter().filter(|&&w| w != l).count();
+            if distinct_winners > 0 {
+                self.models.entry(l.to_owned()).or_default().losses += 1;
+            }
+        }
+    }
+
+    /// Models ranked by win rate descending, then wins descending, then lowest avg latency.
+    #[must_use]
+    pub fn ranked(&self) -> Vec<(&str, &ArenaModelStats)> {
+        let mut rows: Vec<(&str, &ArenaModelStats)> =
+            self.models.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        rows.sort_by(|(_, a), (_, b)| {
+            b.win_rate()
+                .unwrap_or(-1.0)
+                .total_cmp(&a.win_rate().unwrap_or(-1.0))
+                .then_with(|| b.wins.cmp(&a.wins))
+                .then_with(|| a.avg_ms().total_cmp(&b.avg_ms()))
+        });
+        rows
+    }
+
+    pub fn reset(&mut self) {
+        self.models.clear();
+    }
+}
+
+/// Outcome category for one local LLM generation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaRunOutcome {
+    FirstPass,
+    Repaired,
+    Fallback,
 }
 
 /// Running telemetry for local LLM jobs in the current session.
@@ -205,12 +371,16 @@ struct OllamaOptions {
 }
 
 #[derive(Deserialize)]
-struct OllamaChatResponse {
-    message: OllamaChatMessage,
+struct OllamaStreamChunk {
+    #[serde(default)]
+    message: Option<OllamaChatMessage>,
+    #[serde(default)]
+    done: bool,
 }
 
 #[derive(Deserialize)]
 struct OllamaChatMessage {
+    #[serde(default)]
     content: String,
 }
 
@@ -221,18 +391,29 @@ struct OpenAiChatRequest<'a> {
     temperature: f64,
     seed: i64,
     max_tokens: i32,
+    stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     grammar: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
-struct OpenAiChatResponse {
-    choices: Vec<OpenAiChoice>,
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
 }
 
 #[derive(Deserialize)]
-struct OpenAiChoice {
-    message: OllamaChatMessage,
+struct OpenAiStreamChoice {
+    #[serde(default)]
+    delta: Option<OpenAiDelta>,
+    #[serde(default)]
+    message: Option<OllamaChatMessage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiDelta {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 fn build_agent(timeout_secs: u64) -> ureq::Agent {
@@ -286,6 +467,7 @@ pub fn detect_models(endpoint: &str, api_kind: ApiKind) -> Result<Vec<String>, S
 ///
 /// # Errors
 /// Returns an error string if the HTTP call fails or returns an empty response.
+#[allow(dead_code)]
 pub fn generate_script(
     cfg: &LlmConfig,
     prompt: &str,
@@ -294,6 +476,33 @@ pub fn generate_script(
     anchor_script: Option<&str>,
     taste: &TasteModel,
     seed: u64,
+) -> Result<String, String> {
+    generate_script_streaming(
+        cfg,
+        prompt,
+        directive,
+        parents,
+        anchor_script,
+        taste,
+        seed,
+        &mut |_| {},
+    )
+}
+
+/// Streaming variant of [`generate_script`], invoking `on_chunk` as token deltas arrive.
+///
+/// # Errors
+/// Returns an error string if the HTTP call fails or returns an empty response.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_script_streaming(
+    cfg: &LlmConfig,
+    prompt: &str,
+    directive: &str,
+    parents: &[String],
+    anchor_script: Option<&str>,
+    taste: &TasteModel,
+    seed: u64,
+    on_chunk: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let system = format!(
         "You are a 3D CAD concept modeler writing valid Sculta-Pipe scripts.\n\
@@ -355,7 +564,7 @@ pub fn generate_script(
             content: user,
         },
     ];
-    let raw = call_chat(cfg, &messages, seed)?;
+    let raw = call_chat_streaming(cfg, &messages, seed, on_chunk)?;
     Ok(extract_script(&raw))
 }
 
@@ -363,11 +572,26 @@ pub fn generate_script(
 ///
 /// # Errors
 /// Returns an error string if the HTTP call fails or returns an empty response.
+#[allow(dead_code)]
 pub fn repair_script(
     cfg: &LlmConfig,
     broken_script: &str,
     error_message: &str,
     seed: u64,
+) -> Result<String, String> {
+    repair_script_streaming(cfg, broken_script, error_message, seed, &mut |_| {})
+}
+
+/// Streaming variant of [`repair_script`], invoking `on_chunk` as token deltas arrive.
+///
+/// # Errors
+/// Returns an error string if the HTTP call fails or returns an empty response.
+pub fn repair_script_streaming(
+    cfg: &LlmConfig,
+    broken_script: &str,
+    error_message: &str,
+    seed: u64,
+    on_chunk: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     let messages = [
         ChatMessage {
@@ -387,22 +611,28 @@ pub fn repair_script(
             ),
         },
     ];
-    let raw = call_chat(cfg, &messages, seed)?;
+    let raw = call_chat_streaming(cfg, &messages, seed, on_chunk)?;
     Ok(extract_script(&raw))
 }
 
-fn call_chat(cfg: &LlmConfig, messages: &[ChatMessage], seed: u64) -> Result<String, String> {
+fn call_chat_streaming(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    seed: u64,
+    on_chunk: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let agent = build_agent(GENERATE_TIMEOUT_SECS);
     let base = cfg.endpoint.trim_end_matches('/');
     let seed_i64 = (seed & (i64::MAX as u64)) as i64;
+    let mut full = String::new();
 
-    let content = match cfg.api_kind {
+    match cfg.api_kind {
         ApiKind::Ollama => {
             let url = format!("{base}/api/chat");
             let body = OllamaChatRequest {
                 model: &cfg.model,
                 messages,
-                stream: false,
+                stream: true,
                 options: OllamaOptions {
                     temperature: cfg.temperature,
                     seed: seed_i64,
@@ -410,15 +640,23 @@ fn call_chat(cfg: &LlmConfig, messages: &[ChatMessage], seed: u64) -> Result<Str
                     repeat_penalty: 1.15,
                 },
             };
-            let mut resp = agent
+            let resp = agent
                 .post(&url)
                 .send_json(&body)
                 .map_err(|e| format!("ollama request failed: {e}"))?;
-            let parsed: OllamaChatResponse = resp
-                .body_mut()
-                .read_json()
-                .map_err(|e| format!("ollama response parse failed: {e}"))?;
-            parsed.message.content
+            let reader = BufReader::new(resp.into_body().into_reader());
+            for line in reader.lines() {
+                let line = line.map_err(|e| format!("ollama stream read failed: {e}"))?;
+                if let Some((delta, done)) = parse_ollama_stream_line(&line) {
+                    if !delta.is_empty() {
+                        full.push_str(&delta);
+                        on_chunk(&delta);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
         }
         ApiKind::OpenAiCompat => {
             let url = if base.ends_with("/v1") {
@@ -432,29 +670,66 @@ fn call_chat(cfg: &LlmConfig, messages: &[ChatMessage], seed: u64) -> Result<Str
                 temperature: cfg.temperature,
                 seed: seed_i64,
                 max_tokens: 420,
+                stream: true,
                 grammar: cfg.use_gbnf.then_some(sculta_lang::SPEC_PIPE_GBNF),
             };
-            let mut resp = agent
+            let resp = agent
                 .post(&url)
                 .send_json(&body)
                 .map_err(|e| format!("llm request failed: {e}"))?;
-            let parsed: OpenAiChatResponse = resp
-                .body_mut()
-                .read_json()
-                .map_err(|e| format!("llm response parse failed: {e}"))?;
-            parsed
-                .choices
-                .into_iter()
-                .next()
-                .map(|c| c.message.content)
-                .unwrap_or_default()
+            let reader = BufReader::new(resp.into_body().into_reader());
+            for line in reader.lines() {
+                let line = line.map_err(|e| format!("llm stream read failed: {e}"))?;
+                if let Some((delta, done)) = parse_openai_sse_line(&line) {
+                    if !delta.is_empty() {
+                        full.push_str(&delta);
+                        on_chunk(&delta);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            }
         }
-    };
+    }
 
-    if content.trim().is_empty() {
+    if full.trim().is_empty() {
         return Err("local LLM returned an empty response".to_owned());
     }
-    Ok(content)
+    Ok(full)
+}
+
+/// Parse one NDJSON line from Ollama `/api/chat` (`stream: true`).
+#[must_use]
+pub fn parse_ollama_stream_line(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chunk: OllamaStreamChunk = serde_json::from_str(trimmed).ok()?;
+    let delta = chunk.message.map(|m| m.content).unwrap_or_default();
+    Some((delta, chunk.done))
+}
+
+/// Parse one SSE `data: ...` line (or single non-streaming JSON fallback) from OpenAI `/v1/chat/completions`.
+#[must_use]
+pub fn parse_openai_sse_line(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return None;
+    }
+    let payload = trimmed.strip_prefix("data:").map_or(trimmed, str::trim);
+    if payload == "[DONE]" {
+        return Some((String::new(), true));
+    }
+    let chunk: OpenAiStreamChunk = serde_json::from_str(payload).ok()?;
+    let choice = chunk.choices.into_iter().next()?;
+    let delta = choice
+        .delta
+        .and_then(|d| d.content)
+        .or_else(|| choice.message.map(|m| m.content))
+        .unwrap_or_default();
+    Some((delta, false))
 }
 
 /// Sanitize raw LLM output into clean Sculta-Pipe source:
@@ -600,6 +875,40 @@ mod tests {
     }
 
     #[test]
+    fn parses_ollama_ndjson_and_openai_sse_stream_lines() {
+        assert_eq!(
+            parse_ollama_stream_line(r#"{"message":{"content":"hull = "},"done":false}"#),
+            Some(("hull = ".to_owned(), false))
+        );
+        assert_eq!(
+            parse_ollama_stream_line(r#"{"message":{"content":""},"done":true}"#),
+            Some((String::new(), true))
+        );
+        assert_eq!(
+            parse_openai_sse_line(r#"data: {"choices":[{"delta":{"content":"box(1,2,3)"}}]}"#),
+            Some(("box(1,2,3)".to_owned(), false))
+        );
+        assert_eq!(
+            parse_openai_sse_line("data: [DONE]"),
+            Some((String::new(), true))
+        );
+    }
+
+    #[test]
+    fn arena_ledger_ranks_models_from_cross_model_matchups() {
+        let mut ledger = ArenaLedger::default();
+        ledger.record_run("model-a", ArenaRunOutcome::FirstPass, 4200.0);
+        ledger.record_run("model-b", ArenaRunOutcome::Repaired, 7800.0);
+        ledger.record_matchup(&["model-a"], &["model-b", "model-a"]);
+        ledger.record_matchup(&["model-a"], &["model-b"]);
+        let ranked = ledger.ranked();
+        assert_eq!(ranked[0].0, "model-a");
+        assert_eq!(ranked[0].1.wins, 2);
+        assert_eq!(ranked[1].0, "model-b");
+        assert_eq!(ranked[1].1.losses, 2);
+    }
+
+    #[test]
     #[ignore = "requires a running local Ollama instance with qwen2.5:3b"]
     fn live_ollama_e2e_generates_valid_watertight_sculta() {
         let cfg = LlmConfig::default();
@@ -609,7 +918,8 @@ mod tests {
                       wing_r = box(1.8, 1.1, 0.12, at=(1.3,-0.6,0)) | mat(\"hull\", color=(0.86,0.88,0.92), metallic=0.25, roughness=0.4)\n\
                       wing_l = box(1.8, 1.1, 0.12, at=(-1.3,-0.6,0)) | mat(\"hull\", color=(0.86,0.88,0.92), metallic=0.25, roughness=0.4)\n\
                       canopy = box(0.42, 1.0, 0.32, at=(0,0.4,0.38)) | mat(\"glass\", color=(0.12,0.18,0.26), metallic=0.8, roughness=0.12)";
-        let mut script = generate_script(
+        let mut chunks = 0usize;
+        let mut script = generate_script_streaming(
             &cfg,
             "spaceship",
             "wide heavy armored silhouette",
@@ -617,8 +927,13 @@ mod tests {
             Some(anchor),
             &taste,
             42,
+            &mut |_| chunks += 1,
         )
-        .expect("ollama generate_script failed");
+        .expect("ollama generate_script_streaming failed");
+        assert!(
+            chunks > 1,
+            "expected multiple streaming chunks, got {chunks}"
+        );
         let mut last_err = None;
         for attempt in 0..=cfg.max_repairs {
             let mut scene = sculta_core::Scene::new();
@@ -626,7 +941,7 @@ mod tests {
             match sculta_lang::eval_script(&mut scene, sculta_lang::Dialect::Pipe, &script) {
                 Ok(obs) if !scene.part_names().is_empty() => {
                     eprintln!(
-                        "live Ollama OK on attempt {attempt}: {} parts ({:.1}ms)\n{script}",
+                        "live Ollama streaming OK on attempt {attempt} ({chunks} chunks): {} parts ({:.1}ms)\n{script}",
                         scene.part_names().len(),
                         obs.elapsed_ms
                     );
@@ -637,8 +952,14 @@ mod tests {
                     eprintln!("attempt {attempt} failed: {e}\n{script}");
                     last_err = Some(e.clone());
                     if attempt < cfg.max_repairs {
-                        script = repair_script(&cfg, &script, &e, 100 + attempt as u64)
-                            .expect("repair call failed");
+                        script = repair_script_streaming(
+                            &cfg,
+                            &script,
+                            &e,
+                            100 + attempt as u64,
+                            &mut |_| {},
+                        )
+                        .expect("repair call failed");
                     }
                 }
             }
