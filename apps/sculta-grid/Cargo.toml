@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "sculta-grid"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Interactive evolutionary 3D blockout grid built with Rune and Sculta"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "9abba7e5047e649493a4cfd80df465f4b9054398", features = ["woff2"] }
+sculta-core = { path = "../../crates/sculta-core" }
+sculta-lang = { path = "../../crates/sculta-lang" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev]
+# Keep Sculta geometry/rasterization snappy even in debug builds.
+opt-level = 1
+
+[profile.dev.package.sculta-core]
+opt-level = 2
+
+[profile.dev.package.sculta-lang]
+opt-level = 2
