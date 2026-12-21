@@ -1907,19 +1907,279 @@ pub fn spawn_generation_multi(
         .collect()
 }
 
+/// Named continuous gene sliders exposed in the Inspector for live parametric sculpting.
+pub const GENE_SLIDERS: &[(usize, &str)] = &[
+    (0, "length"),
+    (1, "width"),
+    (2, "height"),
+    (4, "span"),
+    (7, "curvature"),
+    (12, "metallic"),
+    (13, "roughness"),
+    (14, "detail"),
+    (15, "palette"),
+];
+
+/// Quick one-click directional mutation presets for the steering bar.
+pub const STEER_PRESETS: &[&str] = &[
+    "wider",
+    "sleeker",
+    "taller",
+    "chunkier",
+    "curved",
+    "brutalist",
+    "hollowed",
+    "metallic",
+    "matte",
+    "glow",
+];
+
+/// An editable numeric constant parsed from an arbitrary Sculta-Pipe script (for LLM/edited cells).
+#[derive(Debug, Clone)]
+pub struct ScriptParam {
+    pub label: String,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Apply directional refinement keywords (e.g. `"wider"`, `"brutalist"`, `"metallic"`) to a genome.
+pub fn apply_steering_to_genome(g: &mut Genome, steer: &str) {
+    let s = steer.to_ascii_lowercase();
+    if s.contains("wide") || s.contains("broad") || s.contains("wing") {
+        g.genes[1] = (g.genes[1] + 0.28).clamp(0.0, 1.0);
+        g.genes[4] = (g.genes[4] + 0.34).clamp(0.0, 1.0);
+    }
+    if s.contains("sleek") || s.contains("long") || s.contains("slim") || s.contains("narrow") {
+        g.genes[0] = (g.genes[0] + 0.32).clamp(0.0, 1.0);
+        g.genes[2] = (g.genes[2] - 0.26).clamp(0.0, 1.0);
+        g.genes[3] = (g.genes[3] + 0.20).clamp(0.0, 1.0);
+    }
+    if s.contains("tall") || s.contains("high") || s.contains("spire") {
+        g.genes[2] = (g.genes[2] + 0.34).clamp(0.0, 1.0);
+        g.genes[9] = (g.genes[9] + 0.30).clamp(0.0, 1.0);
+    }
+    if s.contains("chunk") || s.contains("heavy") || s.contains("thick") || s.contains("bulk") {
+        g.genes[1] = (g.genes[1] + 0.30).clamp(0.0, 1.0);
+        g.genes[2] = (g.genes[2] + 0.24).clamp(0.0, 1.0);
+        g.genes[4] = (g.genes[4] - 0.16).clamp(0.0, 1.0);
+    }
+    if s.contains("curv") || s.contains("round") || s.contains("smooth") || s.contains("organic") {
+        g.genes[7] = (g.genes[7] + 0.40).clamp(0.0, 1.0);
+    }
+    if s.contains("brutal") || s.contains("angular") || s.contains("sharp") || s.contains("box") {
+        g.genes[7] = (g.genes[7] - 0.45).clamp(0.0, 1.0);
+        g.genes[1] = (g.genes[1] + 0.16).clamp(0.0, 1.0);
+    }
+    if s.contains("hollow") || s.contains("cut") || s.contains("pierce") || s.contains("detail") {
+        g.genes[14] = (g.genes[14] + 0.38).clamp(0.0, 1.0);
+    }
+    if s.contains("minimal") || s.contains("clean") || s.contains("simple") {
+        g.genes[14] = (g.genes[14] - 0.38).clamp(0.0, 1.0);
+    }
+    if s.contains("metal") || s.contains("chrome") || s.contains("steel") {
+        g.genes[12] = (g.genes[12] + 0.42).clamp(0.0, 1.0);
+        g.genes[13] = (g.genes[13] - 0.22).clamp(0.0, 1.0);
+    }
+    if s.contains("matte") || s.contains("rough") || s.contains("ceramic") || s.contains("clay") {
+        g.genes[12] = (g.genes[12] - 0.38).clamp(0.0, 1.0);
+        g.genes[13] = (g.genes[13] + 0.34).clamp(0.0, 1.0);
+    }
+    if s.contains("glow") || s.contains("neon") || s.contains("engine") {
+        g.genes[8] = (g.genes[8] + 0.35).clamp(0.0, 1.0);
+        g.genes[11] = (g.genes[11] + 0.28).clamp(0.0, 1.0);
+    }
+    let hints = PromptHints::parse(steer);
+    if let Some(idx) = hints.palette_idx {
+        g.genes[15] = (idx as f64 + 0.5) / PALETTES.len() as f64;
+    }
+}
+
+/// Extract up to `limit` tweakable decimal parameters from any Sculta-Pipe script.
+#[must_use]
+pub fn extract_script_params(script: &str, limit: usize) -> Vec<ScriptParam> {
+    let mut params = Vec::new();
+    let mut line_offset = 0usize;
+    for line in script.split_inclusive('\n') {
+        if params.len() >= limit {
+            break;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            line_offset += line.len();
+            continue;
+        }
+        let part_name = trimmed
+            .split('=')
+            .next()
+            .map_or("part", str::trim)
+            .to_owned();
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_quote = false;
+        let mut num_idx = 0usize;
+        while i < bytes.len() && params.len() < limit {
+            let b = bytes[i];
+            if b == b'"' {
+                in_quote = !in_quote;
+                i += 1;
+                continue;
+            }
+            if !in_quote && b == b'#' {
+                break;
+            }
+            if !in_quote {
+                let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+                let starts_num = (b.is_ascii_digit()
+                    || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
+                    && !prev.is_ascii_alphanumeric()
+                    && prev != b'_';
+                if starts_num {
+                    let start = i;
+                    if b == b'-' {
+                        i += 1;
+                    }
+                    let mut has_dot = false;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                        if bytes[i] == b'.' {
+                            has_dot = true;
+                        }
+                        i += 1;
+                    }
+                    if has_dot
+                        && let Ok(val) = line[start..i].parse::<f64>()
+                        && val.abs() >= 0.04
+                    {
+                        let prefix = &line[..start];
+                        let (label, min, max) = if prefix.ends_with("metallic=") {
+                            (format!("{part_name}.met"), 0.0, 1.0)
+                        } else if prefix.ends_with("roughness=") {
+                            (format!("{part_name}.rgh"), 0.05, 1.0)
+                        } else {
+                            let axis = match num_idx {
+                                0 => "x",
+                                1 => "y",
+                                2 => "z",
+                                _ => "p",
+                            };
+                            let span = val.abs().max(0.5);
+                            let (lo, hi) = if val > 0.0 {
+                                ((val * 0.25).max(0.05), (val * 2.2).max(val + span))
+                            } else {
+                                (val * 2.0 - span * 0.5, (val * 0.2).min(-0.05))
+                            };
+                            (format!("{part_name}.{axis}"), lo, hi)
+                        };
+                        num_idx += 1;
+                        if num_idx <= 3
+                            || prefix.ends_with("metallic=")
+                            || prefix.ends_with("roughness=")
+                        {
+                            params.push(ScriptParam {
+                                label,
+                                value: val,
+                                min,
+                                max,
+                                byte_start: line_offset + start,
+                                byte_end: line_offset + i,
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        line_offset += line.len();
+    }
+    params
+}
+
+/// Replace one extracted [`ScriptParam`] literal inside `script` with `next_val`.
+#[must_use]
+pub fn replace_script_param(script: &str, param: &ScriptParam, next_val: f64) -> String {
+    if param.byte_start > param.byte_end || param.byte_end > script.len() {
+        return script.to_owned();
+    }
+    let clamped = next_val.clamp(param.min, param.max);
+    let mut out = String::with_capacity(script.len() + 8);
+    out.push_str(&script[..param.byte_start]);
+    let _ = write!(out, "{clamped:.2}");
+    out.push_str(&script[param.byte_end..]);
+    out
+}
+
+/// Generate a steered batch of `count` candidates from 0, 1, or 2+ parent genomes.
+#[must_use]
+pub fn spawn_generation_steered(
+    prompt: &str,
+    count: usize,
+    parents: &[Genome],
+    taste: &TasteModel,
+    temp: MutationTemp,
+    seed: u64,
+    steer: &str,
+) -> Vec<Candidate> {
+    let mut cands = spawn_generation_multi(prompt, count, parents, taste, temp, seed);
+    let trimmed = steer.trim();
+    if trimmed.is_empty() {
+        return cands;
+    }
+    let mut rng = Rng::new(seed ^ 0x51A7_EED1);
+    for (i, c) in cands.iter_mut().enumerate() {
+        apply_steering_to_genome(&mut c.genome, trimmed);
+        if i > 0 {
+            c.genome = c.genome.mutate(temp.sigma() * 0.45, &mut rng);
+            apply_steering_to_genome(&mut c.genome, trimmed);
+        }
+        c.script = c.genome.to_sculta(prompt);
+        c.label = format!("{trimmed} · {}", c.genome.tag());
+    }
+    cands
+}
+
 /// Perturb floating-point numeric literals in an arbitrary hand-edited Sculta-Pipe script
 /// while preserving comments, strings, identifiers, and integer counts (`segs=`, `rings=`).
+#[cfg(test)]
 #[must_use]
 pub fn mutate_raw_script(script: &str, temp: MutationTemp, seed: u64) -> String {
+    mutate_raw_script_steered(script, temp, seed, "")
+}
+
+/// Steered variant of [`mutate_raw_script`] biasing X/Y/metallic/roughness according to `steer`.
+#[must_use]
+pub fn mutate_raw_script_steered(
+    script: &str,
+    temp: MutationTemp,
+    seed: u64,
+    steer: &str,
+) -> String {
     let mut rng = Rng::new(seed);
     let rel_scale = match temp {
         MutationTemp::Tight => 0.08,
         MutationTemp::Balanced => 0.18,
         MutationTemp::Wild => 0.34,
     };
+    let s = steer.to_ascii_lowercase();
+    let bias_x = if s.contains("wide") || s.contains("chunk") {
+        1.24
+    } else if s.contains("sleek") || s.contains("narrow") {
+        0.84
+    } else {
+        1.0
+    };
+    let bias_y = if s.contains("sleek") || s.contains("long") || s.contains("tall") {
+        1.22
+    } else if s.contains("chunk") {
+        0.90
+    } else {
+        1.0
+    };
     // Keep one consistent global aspect/color shift per variant so symmetry looks intentional.
-    let global_x = 1.0 + rng.signed() * rel_scale;
-    let global_y = 1.0 + rng.signed() * rel_scale;
+    let global_x = (1.0 + rng.signed() * rel_scale) * bias_x;
+    let global_y = (1.0 + rng.signed() * rel_scale) * bias_y;
     let global_hue_shift = [
         rng.signed() * rel_scale * 0.45,
         rng.signed() * rel_scale * 0.45,
@@ -2158,5 +2418,24 @@ mod tests {
             eval_script(&mut scene, Dialect::Pipe, &mutated).is_ok(),
             "mutated script failed:\n{mutated}"
         );
+
+        let steered = spawn_generation_steered(
+            "spaceship",
+            4,
+            &[gen1[0].genome],
+            &taste,
+            MutationTemp::Balanced,
+            202,
+            "wider metallic",
+        );
+        assert_eq!(steered.len(), 4);
+        assert!(steered[0].genome.genes[4] >= gen1[0].genome.genes[4]);
+
+        let params = extract_script_params(&gen1[0].script, 6);
+        assert!(!params.is_empty());
+        let tweaked = replace_script_param(&gen1[0].script, &params[0], params[0].value * 1.15);
+        let mut scene2 = Scene::new();
+        scene2.strict_manifold = true;
+        assert!(eval_script(&mut scene2, Dialect::Pipe, &tweaked).is_ok());
     }
 }

@@ -16,16 +16,18 @@ use engine::{ExecBackend, OrbitAngles, ViewMode};
 use icons::IconSet;
 use llm::{ApiKind, ArenaLedger, ArenaRunOutcome, GenerationMode, LlmConfig, LlmStats};
 use rune::{
-    App, AppSpec, Drag, Key, KeyEvent, MenuItem, Phase, Pixels, TextEdit, Titlebar, Tx, Waker,
+    App, AppSpec, Drag, Key, KeyEvent, MagnifyEvent, MenuItem, Phase, Pixels, TextEdit, Titlebar,
+    Tx, Waker, WheelEvent,
 };
 use sculta_core::PolyMesh;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use synth::{Candidate, Genome, MutationTemp};
+use synth::{Candidate, Genome, MutationTemp, ScriptParam};
 use taste::{FeatureVec, SceneStats, ShapeStash, TasteModel};
 
 pub const MIN_GRID: usize = 1;
@@ -70,6 +72,15 @@ impl StudioTheme {
         match self {
             Self::Paper => [0x16, 0x16, 0x16],
             Self::Ink => [0xF3, 0xF3, 0xF1],
+        }
+    }
+
+    /// 1px border color in sRGB for exported contact sheets.
+    #[must_use]
+    pub fn border_srgb(self) -> [u8; 3] {
+        match self {
+            Self::Paper => [0xE5, 0xE5, 0xE2],
+            Self::Ink => [0x24, 0x24, 0x24],
         }
     }
 
@@ -216,6 +227,25 @@ struct CellSnapshot {
     view_override: Option<ViewMode>,
 }
 
+/// A recorded ancestor node in the visual evolutionary lineage strip.
+pub struct LineageNode {
+    pub id: u64,
+    pub generation: u32,
+    pub prompt: String,
+    pub label: String,
+    pub genome: Option<Genome>,
+    pub script: String,
+    pub thumb: Pixels,
+    pub has_thumb: bool,
+    pub thumb_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Cached 3D thumbnail pixels for a stashed shape (retains raw untinted RGBA for theme switching).
+pub struct StashThumb {
+    pub pixels: Pixels,
+    pub raw: (u32, u32, Vec<u8>),
+}
+
 /// Right-hand collapsible 3-tab sidebar (matching NEN's `.sidebar-tabs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -297,6 +327,11 @@ pub struct State {
     pub view_mode: ViewMode,
     pub sync_orbit: bool,
     pub compare_ghost: bool,
+    pub turntable_spin: bool,
+    spin_flag: Arc<AtomicBool>,
+    last_spin_tick: Instant,
+    pub steer_input: TextEdit,
+    pub active_steer: String,
     pub window_dims: (f32, f32),
     pub last_rendered_dims: (usize, usize),
     pub temp: MutationTemp,
@@ -313,6 +348,8 @@ pub struct State {
     pub parent_genomes: Vec<Genome>,
     pub parent_scripts: Vec<String>,
     pub parent_mesh: Option<(Arc<PolyMesh>, SceneStats)>,
+    pub lineage: Vec<LineageNode>,
+    pub next_lineage_id: u64,
     pub active_profile: String,
     pub available_profiles: Vec<String>,
     pub profiles_dir: PathBuf,
@@ -322,9 +359,11 @@ pub struct State {
     pub taste_path: PathBuf,
     pub stash: ShapeStash,
     pub stash_path: PathBuf,
+    pub stash_thumbs: HashMap<u64, StashThumb>,
     pub drawer: DrawerTab,
     pub inspected_index: Option<usize>,
     pub inspector_code: TextEdit,
+    pub inspector_params: Vec<ScriptParam>,
     pub inspector_error: Option<String>,
     pub status: String,
     pub batch_id: u64,
@@ -380,6 +419,11 @@ impl State {
             view_mode: ViewMode::Iso,
             sync_orbit: false,
             compare_ghost: false,
+            turntable_spin: false,
+            spin_flag: Arc::new(AtomicBool::new(false)),
+            last_spin_tick: Instant::now(),
+            steer_input: TextEdit::new(""),
+            active_steer: String::new(),
             window_dims: (1360.0, 860.0),
             last_rendered_dims: (0, 0),
             temp: MutationTemp::Balanced,
@@ -396,6 +440,8 @@ impl State {
             parent_genomes: Vec::new(),
             parent_scripts: Vec::new(),
             parent_mesh: None,
+            lineage: Vec::new(),
+            next_lineage_id: 1,
             active_profile,
             available_profiles,
             profiles_dir,
@@ -405,9 +451,11 @@ impl State {
             taste_path,
             stash,
             stash_path,
+            stash_thumbs: HashMap::new(),
             drawer: DrawerTab::Closed,
             inspected_index: None,
             inspector_code: TextEdit::new(""),
+            inspector_params: Vec::new(),
             inspector_error: None,
             status: "divide the window (1..24) or click any shape to evolve · 1-9 pick · ⌘k prompt · ⌘z undo".to_owned(),
             batch_id: 0,
@@ -447,7 +495,12 @@ impl State {
             ui::SIDEBAR_W
         };
         let avail_w = (self.window_dims.0 - sidebar_w - 20.0).max(240.0);
-        let avail_h = (self.window_dims.1 - ui::CHROME_TOTAL_H - 20.0).max(180.0);
+        let lineage_h = if self.lineage.is_empty() {
+            0.0
+        } else {
+            ui::LINEAGE_H
+        };
+        let avail_h = (self.window_dims.1 - ui::CHROME_TOTAL_H - lineage_h - 20.0).max(180.0);
         let count = self.grid_count.max(1);
         let (cols, rows) = ui::grid_dims(count, avail_w, avail_h);
         let cell_w = ((avail_w / cols as f32) - 10.0).max(120.0);
@@ -564,6 +617,446 @@ impl State {
             || self.llm_endpoint_edit.focused
             || self.llm_model_edit.focused
             || self.new_profile_edit.focused
+            || self.steer_input.focused
+    }
+
+    /// Toggle smooth turntable showcase spin across all ready cells.
+    pub fn toggle_spin(&mut self) {
+        self.turntable_spin = !self.turntable_spin;
+        self.spin_flag.store(self.turntable_spin, Ordering::Relaxed);
+        if self.turntable_spin {
+            self.last_spin_tick = Instant::now();
+            if !self.is_headless
+                && let Some(waker) = self.waker.clone()
+            {
+                let flag = Arc::clone(&self.spin_flag);
+                thread::spawn(move || {
+                    while flag.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(45));
+                        if flag.load(Ordering::Relaxed) {
+                            waker();
+                        }
+                    }
+                });
+            }
+            self.status = "turntable spin on — showcasing all viewports.".to_owned();
+        } else {
+            let dims = self.render_dims();
+            for i in 0..self.cells.len() {
+                self.rerender_cell(i, dims);
+            }
+            self.status = "turntable spin off.".to_owned();
+        }
+    }
+
+    fn tick_spin(&mut self) -> bool {
+        if !self.turntable_spin || self.is_headless {
+            return false;
+        }
+        if self.last_spin_tick.elapsed() < Duration::from_millis(40) {
+            return false;
+        }
+        self.last_spin_tick = Instant::now();
+        let dims = self.drag_render_dims();
+        let mut any = false;
+        for i in 0..self.cells.len() {
+            if matches!(self.cells[i].state, CellState::Ready { .. }) && !self.cells[i].dragging {
+                let mut ang = self.cells[i].orbit.unwrap_or_default();
+                ang.yaw_deg = (ang.yaw_deg + 2.4) % 360.0;
+                self.cells[i].view_override = Some(ViewMode::Iso);
+                self.cells[i].orbit = Some(ang);
+                self.rerender_cell(i, dims);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Handle scroll wheel over a cell viewport to zoom smoothly in/out (respects `sync_orbit`).
+    pub fn handle_cell_wheel(&mut self, index: usize, ev: WheelEvent, tx: &mut Tx) -> bool {
+        if !matches!(
+            self.cells.get(index).map(|c| &c.state),
+            Some(CellState::Ready { .. })
+        ) {
+            return false;
+        }
+        let delta = ev.dy;
+        if delta.abs() < 0.01 {
+            return false;
+        }
+        let factor = (1.0 - f64::from(delta) * 0.008).clamp(0.75, 1.35);
+        self.apply_zoom_factor(index, factor);
+        tx.instant();
+        true
+    }
+
+    /// Handle trackpad pinch-to-zoom over a cell viewport (respects `sync_orbit`).
+    pub fn handle_cell_magnify(&mut self, index: usize, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+        if !matches!(
+            self.cells.get(index).map(|c| &c.state),
+            Some(CellState::Ready { .. })
+        ) {
+            return false;
+        }
+        let factor = (1.0 + f64::from(ev.delta)).clamp(0.7, 1.4);
+        self.apply_zoom_factor(index, factor);
+        tx.instant();
+        true
+    }
+
+    fn apply_zoom_factor(&mut self, index: usize, factor: f64) {
+        let dims = self.render_dims();
+        if self.sync_orbit {
+            for i in 0..self.cells.len() {
+                if matches!(self.cells[i].state, CellState::Ready { .. }) {
+                    let mut ang = self.cells[i].orbit.unwrap_or_default();
+                    ang.zoom = (ang.zoom * factor).clamp(0.45, 3.2);
+                    self.cells[i].view_override = Some(ViewMode::Iso);
+                    self.cells[i].orbit = Some(ang);
+                    self.rerender_cell(i, dims);
+                }
+            }
+        } else if let Some(cell) = self.cells.get_mut(index) {
+            let mut ang = cell.orbit.unwrap_or_default();
+            ang.zoom = (ang.zoom * factor).clamp(0.45, 3.2);
+            cell.view_override = Some(ViewMode::Iso);
+            cell.orbit = Some(ang);
+            self.rerender_cell(index, dims);
+        }
+    }
+
+    /// Export all ready cells (or 2+ pinned cells) as `.glb` + `.sculta` plus a tiled `contact_sheet.png`.
+    pub fn export_grid(&mut self) {
+        let pinned_only = self.pinned_count() >= 2;
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut tiles: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let bg = self.theme.viewport_bg_srgb();
+        let border = self.theme.border_srgb();
+
+        for (i, cell) in self.cells.iter().enumerate() {
+            if pinned_only && !cell.pinned {
+                continue;
+            }
+            if let Some(script) = cell.script()
+                && matches!(cell.state, CellState::Ready { .. })
+            {
+                items.push((format!("cell_{:02}", i + 1), script.to_owned()));
+                if let Some(Some((w, h, raw))) = self.cell_rgba_cache.get(i) {
+                    let mut tinted = raw.clone();
+                    engine::recolor_studio_bg(&mut tinted, *w, *h, bg);
+                    tiles.push((*w, *h, tinted));
+                }
+            }
+        }
+        if items.is_empty() {
+            self.status = "no ready cells to export.".to_owned();
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let batch_dir = self
+            .export_dir
+            .join(format!("gen{}_batch_{ts}", self.generation));
+        let (cols, _) = ui::grid_dims(items.len(), 1200.0, 720.0);
+        let count = items.len();
+        self.status = format!(
+            "exporting {count} shapes + contact_sheet.png to {}…",
+            batch_dir.display()
+        );
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let result = engine::export_batch_with_sheet(
+                &items, &tiles, cols, bg, border, &batch_dir, "glb",
+            );
+            let _ = tx.send(WorkerMsg::ExportDone { result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Mutate the current lineage along a directional refinement (`wider`, `brutalist`, freeform text).
+    pub fn mutate_with_steer(&mut self, steer: &str) {
+        let trimmed = steer.trim().to_owned();
+        if trimmed.is_empty() {
+            self.active_steer.clear();
+            return;
+        }
+        if !self.cells.is_empty() {
+            self.push_undo();
+        }
+        // If no parent has been picked yet, seed from pinned cells or cell 0 so steering refines in place.
+        if self.parent_scripts.is_empty() {
+            let mut seeds_g = Vec::new();
+            let mut seeds_s = Vec::new();
+            for cell in &self.cells {
+                if cell.pinned
+                    && let CellState::Ready { script, .. } = &cell.state
+                {
+                    seeds_s.push(script.clone());
+                    if let Some(g) = cell.genome {
+                        seeds_g.push(g);
+                    }
+                }
+            }
+            if seeds_s.is_empty()
+                && let Some(first) = self.cells.first()
+                && let CellState::Ready { script, .. } = &first.state
+            {
+                seeds_s.push(script.clone());
+                if let Some(g) = first.genome {
+                    seeds_g.push(g);
+                }
+            }
+            self.parent_genomes = seeds_g;
+            self.parent_scripts = seeds_s;
+        }
+        self.taste.nudge_from_steer(&trimmed);
+        if !self.is_headless {
+            let _ = self.taste.save(&self.taste_path);
+        }
+        self.active_steer = trimmed.clone();
+        self.steer_input = TextEdit::new("");
+        self.generation += 1;
+        let count = self.grid_count;
+        self.spawn_batch(count);
+        self.status = format!(
+            "steered gen {} → \"{trimmed}\" ({count} variations)",
+            self.generation
+        );
+    }
+
+    /// Live-sculpt one parametric gene (`0.0..=1.0`) on the inspected cell via Inspector sliders.
+    pub fn set_inspected_gene(&mut self, gene_idx: usize, val: f64, fast: bool) {
+        let Some(index) = self.inspected_index.filter(|&i| i < self.cells.len()) else {
+            return;
+        };
+        let Some(mut genome) = self.cells[index].genome else {
+            return;
+        };
+        if gene_idx >= genome.genes.len() {
+            return;
+        }
+        genome.genes[gene_idx] = val.clamp(0.0, 1.0);
+        let script = genome.to_sculta(&self.active_prompt);
+        let label = genome.tag();
+        self.apply_live_slider_script(index, Some(genome), Some(label), script, fast);
+    }
+
+    /// Live-sculpt one extracted numeric parameter on a hand-edited or LLM cell.
+    pub fn set_inspected_script_param(&mut self, param_idx: usize, val: f64, fast: bool) {
+        let Some(index) = self.inspected_index.filter(|&i| i < self.cells.len()) else {
+            return;
+        };
+        let Some(param) = self.inspector_params.get(param_idx).cloned() else {
+            return;
+        };
+        let Some(orig) = self.cells[index].script().map(str::to_owned) else {
+            return;
+        };
+        let script = synth::replace_script_param(&orig, &param, val);
+        self.apply_live_slider_script(index, None, None, script, fast);
+    }
+
+    fn apply_live_slider_script(
+        &mut self,
+        index: usize,
+        genome: Option<Genome>,
+        label: Option<String>,
+        script: String,
+        fast: bool,
+    ) {
+        let view = self.cells[index].effective_view(self.view_mode);
+        let orbit = self.cells[index].orbit;
+        let dims = if fast {
+            self.drag_render_dims()
+        } else {
+            self.render_dims()
+        };
+        if let Ok(out) = engine::eval_and_render(
+            &script,
+            self.backend,
+            self.cli_bin.as_deref(),
+            view,
+            orbit,
+            dims,
+        ) {
+            let features = FeatureVec::extract(&out.stats, &out.script);
+            let mut tinted = out.rgba.clone();
+            engine::recolor_studio_bg(
+                &mut tinted,
+                out.width,
+                out.height,
+                self.theme.viewport_bg_srgb(),
+            );
+            let cell = &mut self.cells[index];
+            if let Some(g) = genome {
+                cell.genome = Some(g);
+            }
+            if let Some(lbl) = label {
+                cell.label = lbl;
+            }
+            cell.apply_pixels(out.width, out.height, tinted);
+            if let Some(slot) = self.cell_rgba_cache.get_mut(index) {
+                *slot = Some((out.width, out.height, out.rgba));
+            }
+            let src = if genome.is_some() {
+                CellSource::Parametric
+            } else {
+                CellSource::Edited
+            };
+            cell.state = CellState::Ready {
+                script: out.script.clone(),
+                stats: Box::new(out.stats),
+                features: Box::new(features),
+                mesh: out.mesh,
+                elapsed_ms: out.elapsed_ms,
+                source: src,
+                note: None,
+                diagnostics: out.diagnostics,
+            };
+            self.inspector_code = TextEdit::new(&out.script);
+            self.inspector_params = synth::extract_script_params(&out.script, 8);
+            self.inspector_error = None;
+        }
+    }
+
+    fn record_lineage(
+        &mut self,
+        generation: u32,
+        label: String,
+        genome: Option<Genome>,
+        script: String,
+        raw_rgba: Option<(u32, u32, Vec<u8>)>,
+    ) {
+        let id = self.next_lineage_id;
+        self.next_lineage_id += 1;
+        let raw = raw_rgba.or_else(|| engine::render_script_thumbnail(&script, 96).ok());
+        let thumb = Pixels::new();
+        let mut has_thumb = false;
+        if let Some((w, h, mut px)) = raw.clone() {
+            engine::recolor_studio_bg(&mut px, w, h, self.theme.viewport_bg_srgb());
+            thumb.set(w, h, px);
+            has_thumb = true;
+        }
+        self.lineage.push(LineageNode {
+            id,
+            generation,
+            prompt: self.active_prompt.clone(),
+            label,
+            genome,
+            script,
+            thumb,
+            has_thumb,
+            thumb_rgba: raw,
+        });
+        if self.lineage.len() > 16 {
+            self.lineage.remove(0);
+        }
+    }
+
+    /// Branch a new generation from any ancestor node in the visual Lineage strip.
+    pub fn branch_from_lineage(&mut self, id: u64) {
+        let Some(node) = self.lineage.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let prompt = node.prompt.clone();
+        let label = node.label.clone();
+        let genome = node.genome;
+        let script = node.script.clone();
+        let gen_origin = node.generation;
+
+        if !self.cells.is_empty() {
+            self.push_undo();
+        }
+        self.active_prompt = prompt.clone();
+        self.prompt_input = TextEdit::new(&prompt);
+        self.active_steer.clear();
+        self.generation += 1;
+        self.parent_genomes = genome.into_iter().collect();
+        self.parent_scripts = vec![script];
+        self.parent_mesh = None;
+        let count = self.grid_count;
+        self.spawn_batch(count);
+        self.status = format!(
+            "branched from g{gen_origin} ({label}) → {count} variations for gen {}",
+            self.generation
+        );
+    }
+
+    /// Cross an ancestor lineage node with pinned cells (or cell 0).
+    pub fn cross_with_lineage(&mut self, id: u64) {
+        let Some(node) = self.lineage.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let label = node.label.clone();
+        let mut scripts = vec![node.script.clone()];
+        let mut genomes: Vec<Genome> = node.genome.into_iter().collect();
+        for cell in &self.cells {
+            if cell.pinned
+                && let CellState::Ready { script, .. } = &cell.state
+            {
+                scripts.push(script.clone());
+                if let Some(g) = cell.genome {
+                    genomes.push(g);
+                }
+            }
+        }
+        if scripts.len() < 2
+            && let Some(first) = self.cells.first()
+            && let CellState::Ready { script, .. } = &first.state
+        {
+            scripts.push(script.clone());
+            if let Some(g) = first.genome {
+                genomes.push(g);
+            }
+        }
+        if !self.cells.is_empty() {
+            self.push_undo();
+        }
+        self.generation += 1;
+        self.parent_genomes = if genomes.len() >= 2 {
+            genomes
+        } else {
+            Vec::new()
+        };
+        self.parent_scripts = scripts;
+        self.parent_mesh = None;
+        let count = self.grid_count;
+        self.spawn_batch(count);
+        self.status = format!(
+            "crossing ancestor ({label}) with current grid → gen {}",
+            self.generation
+        );
+    }
+
+    /// Lazily render `96×96` 3D thumbnails for any stashed shapes that do not have one cached yet.
+    pub fn ensure_stash_thumbs(&mut self) {
+        let bg = self.theme.viewport_bg_srgb();
+        let missing: Vec<(u64, String)> = self
+            .stash
+            .items
+            .iter()
+            .filter(|it| !self.stash_thumbs.contains_key(&it.id))
+            .map(|it| (it.id, it.script.clone()))
+            .collect();
+        for (id, script) in missing {
+            if let Ok((w, h, raw)) = engine::render_script_thumbnail(&script, 96) {
+                let mut tinted = raw.clone();
+                engine::recolor_studio_bg(&mut tinted, w, h, bg);
+                let px = Pixels::new();
+                px.set(w, h, tinted);
+                self.stash_thumbs.insert(
+                    id,
+                    StashThumb {
+                        pixels: px,
+                        raw: (w, h, raw),
+                    },
+                );
+            }
+        }
     }
 
     /// Switch the active named taste profile (auto-saving the current profile first).
@@ -623,6 +1116,19 @@ impl State {
         let id = self
             .stash
             .add(&self.active_prompt, &label, script, stats, features);
+        if let Some(Some((w, h, raw))) = self.cell_rgba_cache.get(index) {
+            let mut tinted = raw.clone();
+            engine::recolor_studio_bg(&mut tinted, *w, *h, self.theme.viewport_bg_srgb());
+            let px = Pixels::new();
+            px.set(*w, *h, tinted);
+            self.stash_thumbs.insert(
+                id,
+                StashThumb {
+                    pixels: px,
+                    raw: (*w, *h, raw.clone()),
+                },
+            );
+        }
         if !self.is_headless
             && let Err(err) = self.stash.save(&self.stash_path)
         {
@@ -898,6 +1404,7 @@ impl State {
             self.push_undo();
         }
         self.active_prompt = prompt;
+        self.active_steer.clear();
         self.generation = 1;
         self.parent_genomes.clear();
         self.parent_scripts.clear();
@@ -1045,6 +1552,19 @@ impl State {
             self.status = format!("breed warning (taste save): {err}");
         }
 
+        let first_pinned_raw = self
+            .cells
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.pinned)
+            .and_then(|(i, _)| self.cell_rgba_cache.get(i).cloned().flatten());
+        self.record_lineage(
+            self.generation,
+            summary.clone(),
+            winner_genomes.first().copied(),
+            winner_scripts[0].clone(),
+            first_pinned_raw,
+        );
         self.push_undo();
         self.generation += 1;
         self.parent_genomes = winner_genomes;
@@ -1271,6 +1791,14 @@ impl State {
             }
         }
 
+        let winner_raw = self.cell_rgba_cache.get(index).cloned().flatten();
+        self.record_lineage(
+            self.generation,
+            winner_label.clone(),
+            winner_genome,
+            winner_script.clone(),
+            winner_raw,
+        );
         self.push_undo();
         self.generation += 1;
         self.parent_genomes = winner_genome.into_iter().collect();
@@ -1302,12 +1830,15 @@ impl State {
                     } else {
                         self.temp
                     };
-                    let script = synth::mutate_raw_script(
+                    let script = synth::mutate_raw_script_steered(
                         base,
                         temp,
                         seed.wrapping_add((i as u64).wrapping_mul(7919)),
+                        &self.active_steer,
                     );
-                    let label = if i == 0 {
+                    let label = if !self.active_steer.is_empty() {
+                        format!("{} · custom", self.active_steer)
+                    } else if i == 0 {
                         "refine · custom".to_owned()
                     } else {
                         format!("var {:02} · custom", i + 1)
@@ -1320,13 +1851,14 @@ impl State {
                 })
                 .collect();
         }
-        synth::spawn_generation_multi(
+        synth::spawn_generation_steered(
             &self.active_prompt,
             count,
             &self.parent_genomes,
             &self.taste,
             self.temp,
             seed,
+            &self.active_steer,
         )
     }
 
@@ -1361,7 +1893,12 @@ impl State {
             let directive = match self.mode {
                 GenerationMode::Parametric => cand.label.clone(),
                 GenerationMode::LocalLlm => {
-                    llm::directive_for(index, self.generation, has_parent).to_owned()
+                    let base = llm::directive_for(index, self.generation, has_parent);
+                    if self.active_steer.is_empty() {
+                        base.to_owned()
+                    } else {
+                        format!("{} · {base}", self.active_steer)
+                    }
                 }
             };
             let mut job_llm_cfg = base_llm_cfg.clone();
@@ -1645,10 +2182,24 @@ impl State {
             Phase::Move => {
                 if dist > DRAG_THRESHOLD_PX {
                     let origin = self.cells[index].drag_origin;
-                    let angles = OrbitAngles {
-                        yaw_deg: origin.yaw_deg - f64::from(drag.dx) * 0.72,
-                        pitch_deg: (origin.pitch_deg + f64::from(drag.dy) * 0.55)
-                            .clamp(-80.0, 80.0),
+                    let angles = if tx.mods().shift {
+                        let w_px = f64::from(drag.w.max(120.0));
+                        let h_px = f64::from(drag.h.max(120.0));
+                        let inv_z = 1.0 / origin.zoom.clamp(0.45, 3.2);
+                        OrbitAngles {
+                            pan_x: (origin.pan_x - f64::from(drag.dx) / w_px * 1.8 * inv_z)
+                                .clamp(-1.4, 1.4),
+                            pan_y: (origin.pan_y + f64::from(drag.dy) / h_px * 1.8 * inv_z)
+                                .clamp(-1.4, 1.4),
+                            ..origin
+                        }
+                    } else {
+                        OrbitAngles {
+                            yaw_deg: origin.yaw_deg - f64::from(drag.dx) * 0.72,
+                            pitch_deg: (origin.pitch_deg + f64::from(drag.dy) * 0.55)
+                                .clamp(-80.0, 80.0),
+                            ..origin
+                        }
                     };
                     self.cells[index].dragging = true;
                     let dims = self.drag_render_dims();
@@ -1788,6 +2339,20 @@ impl State {
     /// Toggle `paper` ↔ `ink` monochrome theme and re-tint all cached viewport backdrops.
     pub fn toggle_theme(&mut self) {
         self.theme = self.theme.toggled();
+        let bg = self.theme.viewport_bg_srgb();
+        for thumb in self.stash_thumbs.values_mut() {
+            let (w, h, ref raw) = thumb.raw;
+            let mut tinted = raw.clone();
+            engine::recolor_studio_bg(&mut tinted, w, h, bg);
+            thumb.pixels.set(w, h, tinted);
+        }
+        for node in &mut self.lineage {
+            if let Some((w, h, ref raw)) = node.thumb_rgba {
+                let mut tinted = raw.clone();
+                engine::recolor_studio_bg(&mut tinted, w, h, bg);
+                node.thumb.set(w, h, tinted);
+            }
+        }
         if self.compare_ghost {
             let dims = self.render_dims();
             for i in 0..self.cells.len() {
@@ -1795,7 +2360,6 @@ impl State {
             }
             return;
         }
-        let bg = self.theme.viewport_bg_srgb();
         for (i, cell) in self.cells.iter_mut().enumerate() {
             if let Some(Some((w, h, raw))) = self.cell_rgba_cache.get(i) {
                 let mut tinted = raw.clone();
@@ -1820,9 +2384,12 @@ impl State {
             .inspected_index
             .and_then(|i| self.cells.get(i))
             .and_then(Cell::script)
+            .map(str::to_owned)
         {
-            self.inspector_code = TextEdit::new(script);
+            self.inspector_params = synth::extract_script_params(&script, 8);
+            self.inspector_code = TextEdit::new(&script);
         } else {
+            self.inspector_params.clear();
             self.inspector_code = TextEdit::new("");
         }
     }
@@ -1954,6 +2521,9 @@ impl State {
             {
                 self.inspected_index = Some(0);
                 self.sync_inspector_editor();
+            }
+            if tab == DrawerTab::Taste {
+                self.ensure_stash_thumbs();
             }
             tab
         };
@@ -2375,7 +2945,9 @@ fn setup(state: &mut State, waker: Waker) {
 }
 
 fn poll(state: &mut State, _now: f64, _tx: &mut Tx) -> bool {
-    state.drain_messages()
+    let msgs = state.drain_messages();
+    let spin = state.tick_spin();
+    msgs || spin
 }
 
 /// Window-level keyboard shortcuts (runs after focused input key handlers).
@@ -2462,8 +3034,10 @@ fn scene_taste(s: &mut State) {
     s.reject_cell(9);
     s.pick_winner(1);
     s.stash.items.clear();
+    s.stash_thumbs.clear();
     s.stash_cell(0);
     s.stash_cell(3);
+    s.ensure_stash_thumbs();
     s.drawer = DrawerTab::Taste;
 }
 
@@ -2593,10 +3167,25 @@ fn main() {
                 .menu("Session"),
         )
         .menu_item(
+            MenuItem::new("Export Grid + Contact Sheet", |s: &mut State, _| {
+                s.export_grid();
+            })
+            .id("export-grid")
+            .menu("Session")
+            .key_equivalent("cmd+shift+e".parse().expect("valid cmd+shift+e")),
+        )
+        .menu_item(
             MenuItem::new("Toggle Paper / Ink", |s: &mut State, _| s.toggle_theme())
                 .id("toggle-theme")
                 .menu("View")
                 .key_equivalent("cmd+t".parse().expect("valid cmd+t")),
+        )
+        .menu_item(
+            MenuItem::new("Toggle Turntable Spin", |s: &mut State, _| {
+                s.toggle_spin();
+            })
+            .id("toggle-spin")
+            .menu("View"),
         )
         .menu_item(
             MenuItem::new("Toggle Sync Orbit", |s: &mut State, _| {
@@ -2625,6 +3214,7 @@ fn main() {
     app.on_ready(move |_| {
         handle.update(|s, tx| {
             s.probe_models();
+            s.ensure_stash_thumbs();
             if s.cells.is_empty() {
                 s.seed_counter = 2026;
                 s.spawn_batch(s.grid_count);

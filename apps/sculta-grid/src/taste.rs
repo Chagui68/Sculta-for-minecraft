@@ -651,6 +651,50 @@ impl TasteModel {
         out
     }
 
+    /// Gently nudge taste weights when the user applies a directional steering command.
+    pub fn nudge_from_steer(&mut self, steer: &str) {
+        let s = steer.to_ascii_lowercase();
+        let step = 0.22;
+        let mut apply = |idx: usize, delta: f64| {
+            self.weights[idx] = (self.weights[idx] + delta).clamp(-MAX_WEIGHT, MAX_WEIGHT);
+        };
+        if s.contains("wide") || s.contains("broad") {
+            apply(0, step);
+        }
+        if s.contains("sleek") || s.contains("long") {
+            apply(1, step);
+            apply(2, -step * 0.7);
+        }
+        if s.contains("tall") || s.contains("spire") {
+            apply(2, step);
+        }
+        if s.contains("chunk") || s.contains("heavy") {
+            apply(3, step);
+        }
+        if s.contains("curv") || s.contains("round") {
+            apply(9, step);
+        }
+        if s.contains("brutal") || s.contains("angular") || s.contains("box") {
+            apply(9, -step);
+            apply(8, -step * 0.6);
+        }
+        if s.contains("hollow") || s.contains("cut") {
+            apply(6, step);
+            apply(7, step);
+        }
+        if s.contains("metal") || s.contains("chrome") {
+            apply(11, step);
+            apply(12, -step * 0.6);
+        }
+        if s.contains("matte") || s.contains("rough") {
+            apply(11, -step);
+            apply(12, step);
+        }
+        if s.contains("glow") || s.contains("neon") {
+            apply(13, step);
+        }
+    }
+
     /// Clear all learned weights and history.
     pub fn reset(&mut self) {
         self.weights = [0.0; NUM_FEATURES];

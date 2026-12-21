@@ -9,14 +9,14 @@ use crate::llm::{
     ApiKind, DEFAULT_LLAMACPP_ENDPOINT, DEFAULT_OLLAMA_ENDPOINT, DEFAULT_OMLX_ENDPOINT,
     GenerationMode,
 };
-use crate::synth::MutationTemp;
+use crate::synth::{GENE_SLIDERS, MutationTemp, STEER_PRESETS};
 use crate::{
     Cell, CellSource, CellState, DrawerTab, GRID_PRESETS, MAX_GRID, MIN_GRID, State, StudioTheme,
 };
 use rune::tok::TextStyle;
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, auto_grow, col, el,
-    row, spacer, text, text_input,
+    Color, Cursor, Cx, Drag, El, Key, KeyEvent, MagnifyEvent, Phase, ScrollSpec, SurfaceFit, Tx,
+    WheelEvent, auto_grow, col, el, row, spacer, text, text_input,
 };
 
 // Exact typography tokens from `wrong-nebula/nen/src/styles.css`.
@@ -31,9 +31,11 @@ const FONT_CODE: TextStyle = TextStyle::new(10.0, 400.0).mono().lh(15.0);
 
 pub const TITLEBAR_H: f32 = 38.0;
 const SUBBAR_H: f32 = 32.0;
+const STEERBAR_H: f32 = 28.0;
+pub const LINEAGE_H: f32 = 64.0;
 const STATUSBAR_H: f32 = 24.0;
 pub const SIDEBAR_W: f32 = 324.0;
-pub const CHROME_TOTAL_H: f32 = TITLEBAR_H + SUBBAR_H + STATUSBAR_H;
+pub const CHROME_TOTAL_H: f32 = TITLEBAR_H + SUBBAR_H + STEERBAR_H + STATUSBAR_H;
 
 #[derive(Debug, Clone, Copy)]
 struct Tokens {
@@ -121,9 +123,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         SIDEBAR_W
     };
     let avail_w = (win_w - sidebar_w - 20.0).max(200.0);
-    let avail_h = (win_h - TITLEBAR_H - SUBBAR_H - STATUSBAR_H - 20.0).max(160.0);
+    let lineage_h = if s.lineage.is_empty() { 0.0 } else { LINEAGE_H };
+    let avail_h = (win_h - CHROME_TOTAL_H - lineage_h - 20.0).max(160.0);
 
-    let main_col = col()
+    let mut main_col = col()
         .key("main-pane")
         .grow(1.0)
         .shrink()
@@ -132,7 +135,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.0)
         .fill(t.bg_canvas)
         .child(viewport_subbar(s, t))
+        .child(steer_bar(s, t))
         .child(viewport_grid(s, t, avail_w, avail_h));
+    if !s.lineage.is_empty() {
+        main_col = main_col.child(lineage_strip(s, t));
+    }
 
     let mut workspace = row()
         .key("workspace")
@@ -319,18 +326,20 @@ fn titlebar(s: &State, t: Tokens, leading_inset: f32, trailing_inset: f32) -> El
 }
 
 fn viewport_subbar(s: &State, t: Tokens) -> El {
+    let compact_bar = s.drawer != DrawerTab::Closed;
+    let mut grid_hdr = row()
+        .gap(5.0)
+        .pr(if compact_bar { 3.0 } else { 6.0 })
+        .center_y()
+        .child(s.icons.view(Icon::SplitViewport, 11.0, t.text_muted));
+    if !compact_bar {
+        grid_hdr = grid_hdr.child(text("grid").font(FONT_CHIP).color(t.text_muted));
+    }
     let mut grid_group = row()
         .key("grid-group")
         .gap(2.0)
         .center_y()
-        .child(
-            row()
-                .gap(5.0)
-                .pr(6.0)
-                .center_y()
-                .child(s.icons.view(Icon::SplitViewport, 11.0, t.text_muted))
-                .child(text("grid").font(FONT_CHIP).color(t.text_muted)),
-        )
+        .child(grid_hdr)
         .child(step_btn(
             "grid-dec",
             t,
@@ -357,7 +366,7 @@ fn viewport_subbar(s: &State, t: Tokens) -> El {
         .child(step_btn("grid-inc", t, "+", s.grid_count < MAX_GRID, |s| {
             s.set_grid_count(s.grid_count + 1);
         }))
-        .child(el().w(6.0).h(1.0));
+        .child(el().w(if compact_bar { 3.0 } else { 6.0 }).h(1.0));
 
     for &preset in GRID_PRESETS {
         let active = s.grid_count == preset;
@@ -370,14 +379,15 @@ fn viewport_subbar(s: &State, t: Tokens) -> El {
         ));
     }
 
-    let mut mutate_group = row().key("mutate-group").gap(2.0).center_y().child(
-        row()
-            .gap(5.0)
-            .pr(6.0)
-            .center_y()
-            .child(s.icons.view(Icon::NodeMix, 11.0, t.text_muted))
-            .child(text("mutate").font(FONT_CHIP).color(t.text_muted)),
-    );
+    let mut mut_hdr = row()
+        .gap(5.0)
+        .pr(if compact_bar { 3.0 } else { 6.0 })
+        .center_y()
+        .child(s.icons.view(Icon::NodeMix, 11.0, t.text_muted));
+    if !compact_bar {
+        mut_hdr = mut_hdr.child(text("mutate").font(FONT_CHIP).color(t.text_muted));
+    }
+    let mut mutate_group = row().key("mutate-group").gap(2.0).center_y().child(mut_hdr);
     for temp in [
         MutationTemp::Tight,
         MutationTemp::Balanced,
@@ -393,14 +403,15 @@ fn viewport_subbar(s: &State, t: Tokens) -> El {
         ));
     }
 
-    let mut view_group = row().key("view-group").gap(2.0).center_y().child(
-        row()
-            .gap(5.0)
-            .pr(6.0)
-            .center_y()
-            .child(s.icons.view(Icon::OrbitView, 11.0, t.text_muted))
-            .child(text("view").font(FONT_CHIP).color(t.text_muted)),
-    );
+    let mut view_hdr = row()
+        .gap(5.0)
+        .pr(if compact_bar { 3.0 } else { 6.0 })
+        .center_y()
+        .child(s.icons.view(Icon::OrbitView, 11.0, t.text_muted));
+    if !compact_bar {
+        view_hdr = view_hdr.child(text("view").font(FONT_CHIP).color(t.text_muted));
+    }
+    let mut view_group = row().key("view-group").gap(2.0).center_y().child(view_hdr);
     for vm in [
         ViewMode::Iso,
         ViewMode::Quad,
@@ -421,8 +432,8 @@ fn viewport_subbar(s: &State, t: Tokens) -> El {
         .key("viewport-subbar")
         .w_full()
         .h(SUBBAR_H)
-        .px(12.0)
-        .gap(10.0)
+        .px(if compact_bar { 8.0 } else { 12.0 })
+        .gap(if compact_bar { 6.0 } else { 10.0 })
         .center_y()
         .fill(t.bg_panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
@@ -569,11 +580,218 @@ fn viewport_subbar(s: &State, t: Tokens) -> El {
             .on_press(|s: &mut State| s.toggle_compare());
     }
 
+    let spin_btn = row()
+        .key("btn-turntable-spin")
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .center_y()
+        .radius(2.0)
+        .fill(if s.turntable_spin {
+            t.inverted_bg
+        } else {
+            t.bg_surface
+        })
+        .border(
+            1.0,
+            if s.turntable_spin {
+                t.inverted_bg
+            } else {
+                t.border_subtle
+            },
+        )
+        .hover_border(if s.turntable_spin {
+            t.inverted_bg
+        } else {
+            t.border_strong
+        })
+        .cursor(Cursor::Pointer)
+        .child(
+            text("spin")
+                .font(if s.turntable_spin {
+                    FONT_BTN_ACTIVE
+                } else {
+                    FONT_CHIP
+                })
+                .color(if s.turntable_spin {
+                    t.inverted_fg
+                } else {
+                    t.text_secondary
+                }),
+        )
+        .on_press(|s: &mut State| s.toggle_spin());
+
+    let export_grid_btn = row()
+        .key("btn-export-grid")
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .center_y()
+        .radius(2.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .hover_border(t.border_strong)
+        .cursor(Cursor::Pointer)
+        .child(s.icons.view(Icon::Export, 10.0, t.text_secondary))
+        .child(
+            text(if pinned >= 2 { "batch" } else { "sheet" })
+                .font(FONT_CHIP)
+                .color(t.text_secondary),
+        )
+        .on_press(|s: &mut State| s.export_grid());
+
     bar.child(spacer())
         .child(sync_btn)
+        .child(spin_btn)
         .child(diff_btn)
+        .child(export_grid_btn)
         .child(sep(t))
         .child(view_group)
+}
+
+fn steer_bar(s: &State, t: Tokens) -> El {
+    let mut chips = row().gap(3.0).center_y();
+    for &preset in STEER_PRESETS {
+        let active = s.active_steer.eq_ignore_ascii_case(preset);
+        chips = chips.child(seg_btn(
+            format!("steer-{preset}"),
+            t,
+            preset.to_owned(),
+            active,
+            move |s| s.mutate_with_steer(preset),
+        ));
+    }
+
+    let steer_field = text_input(&s.steer_input, FONT_META)
+        .key("steer-input")
+        .label("Directional mutation refinement")
+        .placeholder("refine lineage (e.g. wider brutalist)…", t.text_muted)
+        .color(t.text_primary)
+        .grow(1.0)
+        .shrink()
+        .min_w(120.0)
+        .h(20.0)
+        .px(6.0)
+        .py(2.0)
+        .center_y()
+        .radius(2.0)
+        .fill(t.bg_surface)
+        .border(1.0, t.border_subtle)
+        .focus_border(t.border_ink)
+        .on_edit(|s: &mut State| &mut s.steer_input)
+        .on_submit(|s: &mut State, _| {
+            let dir = s.steer_input.text.clone();
+            s.mutate_with_steer(&dir);
+        });
+
+    row()
+        .key("steer-bar")
+        .w_full()
+        .h(STEERBAR_H)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(t.bg_panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .child(text("steer").font(FONT_CHIP).color(t.text_muted))
+        .child(chips)
+        .child(sep(t))
+        .child(steer_field)
+        .child(seg_btn("steer-apply", t, "apply".to_owned(), false, |s| {
+            let dir = s.steer_input.text.clone();
+            s.mutate_with_steer(&dir);
+        }))
+}
+
+fn lineage_strip(s: &State, t: Tokens) -> El {
+    let mut nodes = row().gap(6.0).center_y();
+    for (idx, node) in s.lineage.iter().enumerate() {
+        let id = node.id;
+        if idx > 0 {
+            nodes = nodes.child(text("→").font(FONT_META).color(t.text_muted));
+        }
+        let thumb_el = if node.has_thumb {
+            el().size(40.0, 40.0)
+                .radius(2.0)
+                .clip_rounded(2.0)
+                .fill(t.viewport_bg)
+                .border(1.0, t.border_subtle)
+                .pixels_fit(&node.thumb, SurfaceFit::Fit)
+        } else {
+            el().size(40.0, 40.0)
+                .radius(2.0)
+                .fill(t.viewport_bg)
+                .border(1.0, t.border_subtle)
+        };
+        nodes = nodes.child(
+            row()
+                .key(format!("lin-node-{id}"))
+                .h(48.0)
+                .px(5.0)
+                .gap(6.0)
+                .center_y()
+                .radius(3.0)
+                .fill(t.bg_surface)
+                .border(1.0, t.border_subtle)
+                .hover_border(t.border_ink)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .child(thumb_el)
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .child(
+                                    text(format!("g{}", node.generation))
+                                        .font(FONT_BTN_ACTIVE)
+                                        .color(t.text_primary),
+                                )
+                                .child(
+                                    text(truncate_str(&node.label, 14))
+                                        .font(FONT_META)
+                                        .color(t.text_secondary),
+                                ),
+                        )
+                        .on_press(move |s: &mut State| s.branch_from_lineage(id)),
+                )
+                .child(micro_icon(
+                    format!("lin-cross-{id}"),
+                    s,
+                    t,
+                    Icon::Merge,
+                    false,
+                    true,
+                    move |s| s.cross_with_lineage(id),
+                )),
+        );
+    }
+
+    row()
+        .key("lineage-strip")
+        .w_full()
+        .h(LINEAGE_H)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(t.bg_panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text("LINEAGE").font(FONT_SECTION).color(t.text_muted))
+                .child(text("click to branch").font(FONT_META).color(t.text_muted)),
+        )
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h_full()
+                .center_y()
+                .clip_rounded(0.0)
+                .child(nodes),
+        )
 }
 
 fn viewport_grid(s: &State, t: Tokens, avail_w: f32, avail_h: f32) -> El {
@@ -806,11 +1024,17 @@ fn cell_card(s: &State, t: Tokens, cell: &Cell, index: usize, total: usize) -> E
         .child(viewport_content);
 
     if is_ready {
-        viewport = viewport.cursor(Cursor::Pointer).on_drag(
-            move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+        viewport = viewport
+            .cursor(Cursor::Pointer)
+            .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
                 s.handle_cell_drag(index, drag, tx);
-            },
-        );
+            })
+            .on_wheel(move |s: &mut State, ev: WheelEvent, tx: &mut Tx| {
+                s.handle_cell_wheel(index, ev, tx)
+            })
+            .on_magnify(move |s: &mut State, ev: MagnifyEvent, tx: &mut Tx| {
+                s.handle_cell_magnify(index, ev, tx)
+            });
     }
 
     let is_quad = cell.effective_view(s.view_mode) == ViewMode::Quad;
@@ -1223,75 +1447,97 @@ fn taste_panel(s: &State, t: Tokens) -> El {
     } else {
         for item in s.stash.items.iter().rev().take(10) {
             let id = item.id;
+            let thumb = if let Some(th) = s.stash_thumbs.get(&id) {
+                el().size(44.0, 44.0)
+                    .radius(2.0)
+                    .clip_rounded(2.0)
+                    .fill(t.viewport_bg)
+                    .border(1.0, t.border_subtle)
+                    .pixels_fit(&th.pixels, SurfaceFit::Fit)
+            } else {
+                el().size(44.0, 44.0)
+                    .radius(2.0)
+                    .fill(t.viewport_bg)
+                    .border(1.0, t.border_subtle)
+            };
             stash_card = stash_card.child(
-                col()
+                row()
                     .w_full()
-                    .px(7.0)
+                    .px(6.0)
                     .py(5.0)
-                    .gap(5.0)
+                    .gap(7.0)
+                    .center_y()
                     .radius(2.0)
                     .fill(t.bg_panel)
                     .border(1.0, t.border_subtle)
+                    .child(thumb)
                     .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .gap(6.0)
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(5.0)
                             .child(
-                                text(truncate_str(&item.name, 26))
-                                    .font(FONT_CHIP)
-                                    .color(t.text_primary)
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .truncate(),
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .gap(4.0)
+                                    .child(
+                                        text(truncate_str(&item.name, 20))
+                                            .font(FONT_CHIP)
+                                            .color(t.text_primary)
+                                            .grow(1.0)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(format!(
+                                            "{}p·{}f",
+                                            item.stats.part_count, item.stats.faces
+                                        ))
+                                        .font(FONT_META)
+                                        .color(t.text_muted),
+                                    ),
                             )
                             .child(
-                                text(format!(
-                                    "{}p · {}f",
-                                    item.stats.part_count, item.stats.faces
-                                ))
-                                .font(FONT_META)
-                                .color(t.text_muted),
+                                row()
+                                    .w_full()
+                                    .gap(3.0)
+                                    .center_y()
+                                    .child(seg_btn(
+                                        format!("stash-load-{id}"),
+                                        t,
+                                        "load".to_owned(),
+                                        false,
+                                        move |s| s.load_stashed(id),
+                                    ))
+                                    .child(seg_btn(
+                                        format!("stash-evo-{id}"),
+                                        t,
+                                        "evolve".to_owned(),
+                                        false,
+                                        move |s| s.evolve_stashed(id),
+                                    ))
+                                    .child(seg_btn(
+                                        format!("stash-cross-{id}"),
+                                        t,
+                                        "cross".to_owned(),
+                                        false,
+                                        move |s| s.cross_stashed(id),
+                                    ))
+                                    .child(spacer())
+                                    .child(micro_icon(
+                                        format!("stash-del-{id}"),
+                                        s,
+                                        t,
+                                        Icon::Clear,
+                                        false,
+                                        true,
+                                        move |s| s.remove_stashed(id),
+                                    )),
                             ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(4.0)
-                            .center_y()
-                            .child(seg_btn(
-                                format!("stash-load-{id}"),
-                                t,
-                                "load".to_owned(),
-                                false,
-                                move |s| s.load_stashed(id),
-                            ))
-                            .child(seg_btn(
-                                format!("stash-evo-{id}"),
-                                t,
-                                "evolve".to_owned(),
-                                false,
-                                move |s| s.evolve_stashed(id),
-                            ))
-                            .child(seg_btn(
-                                format!("stash-cross-{id}"),
-                                t,
-                                "cross".to_owned(),
-                                false,
-                                move |s| s.cross_stashed(id),
-                            ))
-                            .child(spacer())
-                            .child(micro_icon(
-                                format!("stash-del-{id}"),
-                                s,
-                                t,
-                                Icon::Clear,
-                                false,
-                                true,
-                                move |s| s.remove_stashed(id),
-                            )),
                     ),
             );
         }
@@ -1497,6 +1743,42 @@ fn inspector_panel(s: &State, t: Tokens) -> El {
                 .child(section_title(t, "EXPORT"))
                 .child(exports),
         );
+
+        // Live parametric sculpting sliders (genome genes or parsed script constants)
+        if let Some(genome) = cell.genome {
+            let mut sliders = section_card(t).child(section_title(t, "PARAMETERS"));
+            for &(gene_idx, name) in GENE_SLIDERS {
+                let val = genome.genes[gene_idx];
+                sliders = sliders.child(param_slider(
+                    format!("gene-sl-{gene_idx}"),
+                    t,
+                    name,
+                    val,
+                    format!("{:.0}%", val * 100.0),
+                    move |s, t_norm, fast| s.set_inspected_gene(gene_idx, t_norm, fast),
+                ));
+            }
+            body = body.child(sliders);
+        } else if !s.inspector_params.is_empty() {
+            let mut sliders = section_card(t).child(section_title(t, "SCRIPT PARAMETERS"));
+            for (p_idx, p) in s.inspector_params.iter().enumerate() {
+                let norm = ((p.value - p.min) / (p.max - p.min).max(1e-6)).clamp(0.0, 1.0);
+                let min = p.min;
+                let max = p.max;
+                sliders = sliders.child(param_slider(
+                    format!("sp-sl-{p_idx}"),
+                    t,
+                    &p.label,
+                    norm,
+                    format!("{:.2}", p.value),
+                    move |s, t_norm, fast| {
+                        let next = min + (max - min) * t_norm;
+                        s.set_inspected_script_param(p_idx, next, fast);
+                    },
+                ));
+            }
+            body = body.child(sliders);
+        }
     }
 
     // Editable multi-line Sculta-Pipe code block with live re-run (⌘↵) and revert.
@@ -2034,6 +2316,49 @@ fn kv_row(t: Tokens, key: &str, val: &str) -> El {
         .center_y()
         .child(text(key).font(FONT_CHIP).color(t.text_secondary))
         .child(text(val).font(FONT_CHIP).color(t.text_primary))
+}
+
+fn param_slider(
+    key: String,
+    t: Tokens,
+    label: &str,
+    norm_val: f64,
+    display_val: String,
+    on_change: impl Fn(&mut State, f64, bool) + 'static,
+) -> El {
+    let track_w = 276.0f32;
+    let fill_w = (norm_val.clamp(0.0, 1.0) as f32) * track_w;
+    col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(text(label).font(FONT_META).color(t.text_secondary))
+                .child(text(display_val).font(FONT_META).color(t.text_primary)),
+        )
+        .child(
+            el().key(key)
+                .w_full()
+                .h(12.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .child(
+                    el().w_full()
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(t.bg_elevated)
+                        .border(1.0, t.border_subtle)
+                        .child(el().w(fill_w).h(4.0).radius(2.0).fill(t.inverted_bg)),
+                )
+                .on_drag(move |s: &mut State, drag: &mut Drag, tx: &mut Tx| {
+                    let frac = f64::from((drag.x / drag.w.max(1.0)).clamp(0.0, 1.0));
+                    let fast = matches!(drag.phase, Phase::Move);
+                    on_change(s, frac, fast);
+                    tx.instant();
+                }),
+        )
 }
 
 fn section_card(t: Tokens) -> El {

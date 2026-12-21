@@ -80,11 +80,17 @@ impl ViewMode {
     }
 }
 
-/// Custom orbit camera angles in degrees (Z-up right-handed coordinates).
+/// Custom orbit, zoom, and pan camera state (Z-up right-handed coordinates).
 #[derive(Debug, Clone, Copy)]
 pub struct OrbitAngles {
     pub yaw_deg: f64,
     pub pitch_deg: f64,
+    /// Orthographic zoom multiplier (`1.0` default; `>1.0` zooms in, `<1.0` zooms out).
+    pub zoom: f64,
+    /// Horizontal camera-plane pan offset in bounding-radius units.
+    pub pan_x: f64,
+    /// Vertical camera-plane pan offset in bounding-radius units.
+    pub pan_y: f64,
 }
 
 impl Default for OrbitAngles {
@@ -92,6 +98,9 @@ impl Default for OrbitAngles {
         Self {
             yaw_deg: DEFAULT_YAW_DEG,
             pitch_deg: DEFAULT_PITCH_DEG,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
         }
     }
 }
@@ -348,8 +357,8 @@ fn build_iso_camera(
     width: usize,
     height: usize,
 ) -> Camera {
-    let w = width.clamp(128, 1024);
-    let h = height.clamp(128, 1024);
+    let w = width.clamp(64, 1024);
+    let h = height.clamp(64, 1024);
     let center = [
         (bbox_min[0] + bbox_max[0]) * 0.5,
         (bbox_min[1] + bbox_max[1]) * 0.5,
@@ -363,17 +372,42 @@ fn build_iso_camera(
     let dist = radius * 3.6;
     let yaw = angles.yaw_deg.to_radians();
     let pitch = angles.pitch_deg.clamp(-82.0, 82.0).to_radians();
+    let dir = [
+        pitch.cos() * yaw.cos(),
+        pitch.cos() * yaw.sin(),
+        pitch.sin(),
+    ];
+    // Camera right & up basis vectors for screen-space panning.
+    let fwd = [-dir[0], -dir[1], -dir[2]];
+    let right_raw = [fwd[1], -fwd[0], 0.0];
+    let rlen = (right_raw[0] * right_raw[0] + right_raw[1] * right_raw[1])
+        .sqrt()
+        .max(1e-6);
+    let right = [right_raw[0] / rlen, right_raw[1] / rlen, 0.0];
+    let cam_up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+    let px = angles.pan_x.clamp(-1.4, 1.4) * radius;
+    let py = angles.pan_y.clamp(-1.4, 1.4) * radius;
+    let target = [
+        center[0] + right[0] * px + cam_up[0] * py,
+        center[1] + right[1] * px + cam_up[1] * py,
+        center[2] + right[2] * px + cam_up[2] * py,
+    ];
     let eye = [
-        center[0] + dist * pitch.cos() * yaw.cos(),
-        center[1] + dist * pitch.cos() * yaw.sin(),
-        center[2] + dist * pitch.sin(),
+        target[0] + dist * dir[0],
+        target[1] + dist * dir[1],
+        target[2] + dist * dir[2],
     ];
     // Keep wide models framed cleanly in portrait cards while filling landscape cards edge-to-edge.
     let aspect = (w as f64 / h as f64).clamp(0.45, 2.5);
-    let ortho_h = (radius * 2.15) / aspect.min(1.0);
+    let zoom = angles.zoom.clamp(0.45, 3.2);
+    let ortho_h = (radius * 2.15) / (aspect.min(1.0) * zoom);
     Camera {
         eye,
-        target: center,
+        target,
         up: [0.0, 0.0, 1.0],
         width: w,
         height: h,
@@ -562,4 +596,249 @@ pub fn export_artifact(
         .export_scene_path(&path)
         .map_err(|e| format!("export {ext}: {e}"))?;
     Ok(path)
+}
+
+/// Render a fast `96×96` RGBA thumbnail directly from a Sculta-Pipe script (untinted studio bg).
+///
+/// # Errors
+/// Returns an error string if evaluation or rendering fails.
+pub fn render_script_thumbnail(script: &str, size: usize) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut scene = Scene::new();
+    eval_script(&mut scene, Dialect::Pipe, script)?;
+    let mesh = scene
+        .merged_scene_mesh()
+        .map_err(|e| format!("merge thumbnail mesh: {e}"))?;
+    let inv = MeshInvariants::compute(&mesh);
+    let stats = SceneStats {
+        bbox_min: inv.bbox_min,
+        bbox_max: inv.bbox_max,
+        size: inv.size,
+        ..SceneStats::default()
+    };
+    render_mesh_rgba(&mesh, &stats, ViewMode::Iso, None, (size, size))
+}
+
+/// Export a batch of cells (`.glb` + `.sculta` per cell) plus a tiled `contact_sheet.png`.
+///
+/// # Errors
+/// Returns an error string if directory creation, model export, or PNG encoding fails.
+pub fn export_batch_with_sheet(
+    items: &[(String, String)],
+    tiles: &[(u32, u32, Vec<u8>)],
+    cols: usize,
+    bg_srgb: [u8; 3],
+    border_srgb: [u8; 3],
+    out_dir: &Path,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create batch dir {}: {e}", out_dir.display()))?;
+    for (stem, script) in items {
+        let _ = export_artifact(script, out_dir, stem, "sculta")?;
+        let _ = export_artifact(script, out_dir, stem, ext)?;
+    }
+    if !tiles.is_empty() {
+        let sheet_path = out_dir.join("contact_sheet.png");
+        write_contact_sheet_png(tiles, cols.max(1), bg_srgb, border_srgb, &sheet_path)?;
+    }
+    Ok(out_dir.to_path_buf())
+}
+
+/// Composite RGBA tiles into a clean monochrome contact sheet PNG with 1px hairlines.
+///
+/// # Errors
+/// Returns an error string if the output file cannot be written.
+pub fn write_contact_sheet_png(
+    tiles: &[(u32, u32, Vec<u8>)],
+    cols: usize,
+    bg_srgb: [u8; 3],
+    border_srgb: [u8; 3],
+    path: &Path,
+) -> Result<(), String> {
+    let cols = cols.max(1).min(tiles.len().max(1));
+    let rows = tiles.len().div_ceil(cols).max(1);
+    let tile_w = tiles
+        .iter()
+        .map(|(w, _, _)| *w as usize)
+        .max()
+        .unwrap_or(256);
+    let tile_h = tiles
+        .iter()
+        .map(|(_, h, _)| *h as usize)
+        .max()
+        .unwrap_or(256);
+    let gap = 12usize;
+    let pad = 16usize;
+    let sheet_w = pad * 2 + cols * tile_w + cols.saturating_sub(1) * gap;
+    let sheet_h = pad * 2 + rows * tile_h + rows.saturating_sub(1) * gap;
+
+    let mut rgb = vec![0u8; sheet_w * sheet_h * 3];
+    for px in rgb.as_chunks_mut::<3>().0 {
+        px[0] = bg_srgb[0];
+        px[1] = bg_srgb[1];
+        px[2] = bg_srgb[2];
+    }
+
+    for (idx, (tw, th, rgba)) in tiles.iter().enumerate() {
+        let r = idx / cols;
+        let c = idx % cols;
+        let x0 = pad + c * (tile_w + gap);
+        let y0 = pad + r * (tile_h + gap);
+        let tw = *tw as usize;
+        let th = *th as usize;
+        let ox = x0 + tile_w.saturating_sub(tw) / 2;
+        let oy = y0 + tile_h.saturating_sub(th) / 2;
+
+        // Draw 1px hairline border around the tile slot
+        for x in x0..(x0 + tile_w).min(sheet_w) {
+            set_rgb(&mut rgb, sheet_w, x, y0, border_srgb);
+            set_rgb(
+                &mut rgb,
+                sheet_w,
+                x,
+                (y0 + tile_h).saturating_sub(1),
+                border_srgb,
+            );
+        }
+        for y in y0..(y0 + tile_h).min(sheet_h) {
+            set_rgb(&mut rgb, sheet_w, x0, y, border_srgb);
+            set_rgb(
+                &mut rgb,
+                sheet_w,
+                (x0 + tile_w).saturating_sub(1),
+                y,
+                border_srgb,
+            );
+        }
+
+        // Blit tile interior (leaving 1px border crisp)
+        for ty in 1..th.saturating_sub(1) {
+            let dy = oy + ty;
+            if dy >= sheet_h {
+                continue;
+            }
+            for tx in 1..tw.saturating_sub(1) {
+                let dx = ox + tx;
+                if dx >= sheet_w {
+                    continue;
+                }
+                let src = (ty * tw + tx) * 4;
+                if src + 2 < rgba.len() {
+                    let dst = (dy * sheet_w + dx) * 3;
+                    rgb[dst] = rgba[src];
+                    rgb[dst + 1] = rgba[src + 1];
+                    rgb[dst + 2] = rgba[src + 2];
+                }
+            }
+        }
+    }
+
+    let png = encode_rgb_png(sheet_w as u32, sheet_h as u32, &rgb);
+    fs::write(path, png).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn set_rgb(buf: &mut [u8], stride: usize, x: usize, y: usize, col: [u8; 3]) {
+    let idx = (y * stride + x) * 3;
+    if idx + 2 < buf.len() {
+        buf[idx] = col[0];
+        buf[idx + 1] = col[1];
+        buf[idx + 2] = col[2];
+    }
+}
+
+/// Minimal pure-Rust truecolor RGB PNG encoder (stored zlib blocks, zero dependencies).
+fn encode_rgb_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    let row_len = w as usize * 3;
+    let mut raw = Vec::with_capacity((row_len + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0); // filter type 0 (None)
+        let start = y * row_len;
+        let end = (start + row_len).min(rgb.len());
+        raw.extend_from_slice(&rgb[start..end]);
+    }
+
+    // Zlib stream with stored (uncompressed) deflate blocks (max 65535 bytes per block).
+    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let is_final = u8::from(offset + len >= raw.len());
+        zlib.push(is_final);
+        let l16 = len as u16;
+        zlib.extend_from_slice(&l16.to_le_bytes());
+        zlib.extend_from_slice(&(!l16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type 2 = RGB
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(tag, data).to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_sheet_png_encodes_and_decodes_cleanly() {
+        let tile = vec![120u8; 32 * 32 * 4];
+        let path =
+            std::env::temp_dir().join(format!("sculta_grid_sheet_test_{}.png", std::process::id()));
+        let _ = fs::remove_file(&path);
+        write_contact_sheet_png(
+            &[(32, 32, tile.clone()), (32, 32, tile)],
+            2,
+            [244, 244, 242],
+            [220, 220, 218],
+            &path,
+        )
+        .expect("write contact sheet");
+        let bytes = fs::read(&path).expect("read png");
+        let (w, h, rgba) = decode_png_rgba(&bytes).expect("decode contact sheet");
+        assert!(w > 64 && h > 32);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let _ = fs::remove_file(&path);
+    }
 }

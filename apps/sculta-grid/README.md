@@ -10,10 +10,11 @@ Start with a single viewport, divide it into `1..=24` aspect-matched sub-windows
 cargo run --manifest-path apps/sculta-grid/Cargo.toml
 ```
 
-Build a release binary and macOS `.app` bundle (`apps/sculta-grid/target/release/Sculta Grid.app`):
+Build a release binary and macOS `.app` bundle (`apps/sculta-grid/target/release/Sculta Grid.app`), or package an ad-hoc signed drag-to-Applications `.dmg`:
 
 ```bash
 apps/sculta-grid/scripts/bundle-macos.sh
+apps/sculta-grid/scripts/package-dmg.sh
 ```
 
 Headless Rune snapshots:
@@ -33,10 +34,17 @@ BIN=apps/sculta-grid/target/debug/sculta-grid
 ## Features
 
 - **Dynamic grid subdivision (`1..=24`) & live resize reflow**: Step with `−` / `+` or presets `1, 2, 4, 6, 9, 10, 12, 16`. Every cell renders with an aspect-matched `Camera` and automatically re-renders when resizing or fullscreening the window.
-- **Click to evolve, drag to orbit, `sync` & `diff`**:
-  - Click any viewport to evolve the next generation; drag past 4 px to orbit live.
-  - Toggle **`sync`** to orbit all cells simultaneously for silhouette comparison.
-  - Toggle **`diff`** to overlay the parent (or first pinned) silhouette as a translucent world-space ghost wireframe.
+- **Click to evolve, drag to orbit, zoom/pan, `sync`, `spin`, `diff` & `sheet`**:
+  - Click any viewport to evolve; drag to orbit; **Shift-drag** to pan; **scroll wheel / trackpad pinch** to zoom.
+  - Toggle **`sync`** to orbit/zoom/pan all cells together; toggle **`spin`** for live turntable showcase rotation; toggle **`diff`** for a world-space parent ghost overlay.
+  - Click **`sheet` / `batch`** (`⌘⇧E`) to batch-export all (or pinned) cells as `.glb` + `.sculta` along with a monochrome `contact_sheet.png`.
+- **Directional Mutation Bar (`steer`)**:
+  - One-click refinement chips (`wider`, `sleeker`, `taller`, `chunkier`, `curved`, `brutalist`, `hollowed`, `metallic`, `matte`, `glow`) plus a freeform input that steers the current lineage (parametric & Local LLM) and nudges taste weights without resetting history.
+- **Visual Lineage Strip & Shape Stash Thumbnails**:
+  - Winning ancestors appear in a bottom **Lineage** strip with live 3D thumbnails—click any ancestor to branch from it or click the merge icon to cross it with the current grid.
+  - **Shape Stash** entries display cached 3D thumbnails alongside `load`, `evolve`, `cross`, and remove controls.
+- **Live Parametric Sliders & Editable Inspector**:
+  - Drag horizontal sliders in **`PARAMETERS`** (parametric genome traits or extracted numeric constants on hand-edited/LLM scripts) to sculpt geometry live, alongside the multiline Sculta-Pipe editor (`⌘↵` re-run), `stash`, and `.sculta` / `.glb` / `.stl` / `.step` / `.svg` export.
 - **Pin/Crossover & Reject-in-Place**:
   - Pin 2+ cells and click **`breed (N)`** (`⌘B`) to cross over their proportions, traits, or Sculta-Pipe scripts.
   - Click **`×`** on a cell to negatively train the taste model and immediately replace only that slot.
