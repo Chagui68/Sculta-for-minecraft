@@ -417,7 +417,7 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 
 ## Contributing & Roadmap
 
-**Sculta accepts contributions through [GitHub Issues](https://github.com/wrong-nebula/sculta/issues) only.** We welcome bug reports, reproducible examples, feature requests, and design proposals. Pull requests are disabled. Maintainers implement changes.
+**Report problems with the Minecraft formats and animations in [this fork's issues](https://github.com/Chagui68/Sculta-for-minecraft/issues).** Problems with the engine itself go to the [original Sculta](https://github.com/wrong-nebula/sculta/issues), which accepts contributions through GitHub Issues only: bug reports, reproducible examples, feature requests, and design proposals. Its pull requests are disabled, and its maintainers implement changes.
 
 - **[Contributor guide](CONTRIBUTING.md)** — what to include in an issue, how to build and test Sculta, and the constraints that guide development.
 - **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — what works today, planned core improvements, opt-in zero-bloat addons, and companion-app boundaries.
