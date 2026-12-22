@@ -19,7 +19,8 @@ use crate::import::{
 use crate::instancing::GlbSceneOptions;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{Pivot, PolyMesh};
+use crate::minecraft::{self, MinecraftOptions};
 use crate::scene::Scene;
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,20 @@ pub enum Format {
     Wrl,
     Fbx,
     Vox,
+    /// Sponge schematic, for WorldEdit and most building tools.
+    Schem,
+    /// Litematica schematic.
+    Litematic,
+    /// Vanilla structure template.
+    Nbt,
+    /// Java Edition block or item model.
+    #[serde(rename = "json")]
+    JavaModel,
+    /// Bedrock geometry, also read by GeckoLib.
+    #[serde(rename = "geo.json")]
+    BedrockGeo,
+    /// Blockbench project.
+    BbModel,
     Dxf,
     Step,
     Svg,
@@ -73,6 +88,12 @@ impl Format {
         "wrl",
         "fbx",
         "vox",
+        "schem",
+        "litematic",
+        "nbt",
+        "json",
+        "geo.json",
+        "bbmodel",
         "dxf",
         "svg",
         #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +116,12 @@ impl Format {
         "x3d",
         "wrl",
         "vox",
+        "schem",
+        "litematic",
+        "nbt",
+        "json",
+        "geo.json",
+        "bbmodel",
         "dxf",
         "step",
         "stp",
@@ -128,6 +155,12 @@ impl Format {
             "wrl" | "vrml" => Ok(Self::Wrl),
             "fbx" => Ok(Self::Fbx),
             "vox" => Ok(Self::Vox),
+            "schem" => Ok(Self::Schem),
+            "litematic" => Ok(Self::Litematic),
+            "nbt" => Ok(Self::Nbt),
+            "json" => Ok(Self::JavaModel),
+            "geo.json" => Ok(Self::BedrockGeo),
+            "bbmodel" => Ok(Self::BbModel),
             "dxf" => Ok(Self::Dxf),
             "step" | "stp" => Ok(Self::Step),
             "svg" => Ok(Self::Svg),
@@ -146,8 +179,38 @@ impl Format {
     /// # Errors
     /// Returns [`ConvertError::UnsupportedFormat`] if the path has no recognized extension.
     pub fn from_path(path: &Path) -> Result<Self, ConvertError> {
+        Self::from_extension(&Self::path_extension(path))
+    }
+
+    /// Lowercase extension of a path without its dot, `geo.json` counting as one.
+    #[must_use]
+    pub fn path_extension(path: &Path) -> String {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.to_ascii_lowercase().ends_with(".geo.json") {
+            return "geo.json".into();
+        }
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        Self::from_extension(ext)
+        ext.to_ascii_lowercase()
+    }
+
+    /// The Minecraft format an extension names, if it is one.
+    #[must_use]
+    pub fn minecraft(ext: &str) -> Option<Self> {
+        Self::from_extension(ext).ok().filter(|f| f.is_minecraft())
+    }
+
+    /// Whether [`crate::minecraft`] reads and writes this format.
+    #[must_use]
+    pub const fn is_minecraft(self) -> bool {
+        matches!(
+            self,
+            Self::Schem
+                | Self::Litematic
+                | Self::Nbt
+                | Self::JavaModel
+                | Self::BedrockGeo
+                | Self::BbModel
+        )
     }
 
     /// Canonical lowercase file extension without a leading dot.
@@ -169,6 +232,12 @@ impl Format {
             Self::Wrl => "wrl",
             Self::Fbx => "fbx",
             Self::Vox => "vox",
+            Self::Schem => "schem",
+            Self::Litematic => "litematic",
+            Self::Nbt => "nbt",
+            Self::JavaModel => "json",
+            Self::BedrockGeo => "geo.json",
+            Self::BbModel => "bbmodel",
             Self::Dxf => "dxf",
             Self::Step => "step",
             Self::Svg => "svg",
@@ -196,6 +265,12 @@ impl Format {
             | Self::Wrl
             | Self::Fbx
             | Self::Vox
+            | Self::Schem
+            | Self::Litematic
+            | Self::Nbt
+            | Self::JavaModel
+            | Self::BedrockGeo
+            | Self::BbModel
             | Self::Dxf
             | Self::Svg => true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -229,7 +304,7 @@ impl Format {
                 | Self::X3d
                 | Self::Wrl
                 | Self::Fbx
-        )
+        ) || self.is_minecraft()
     }
 
     /// Whether this format preserves named multi-part assemblies on export.
@@ -253,7 +328,7 @@ impl Format {
                 | Self::Png
                 | Self::Blend
                 | Self::Fbx
-        )
+        ) || self.is_minecraft()
     }
 }
 
@@ -392,6 +467,8 @@ pub struct ConvertOptions {
     pub render_size: usize,
     /// Camera preset when exporting to `.png` (default `"quad"`).
     pub render_view: String,
+    /// Settings of the Minecraft exporters.
+    pub minecraft: MinecraftOptions,
 }
 
 impl Default for ConvertOptions {
@@ -409,6 +486,7 @@ impl Default for ConvertOptions {
             export_settings: ExportSettings::default(),
             render_size: 512,
             render_view: "quad".to_string(),
+            minecraft: MinecraftOptions::default(),
         }
     }
 }
@@ -485,6 +563,8 @@ pub struct LoadedConversion {
     pub target_unit: Unit,
     pub source_up: String,
     pub warnings: Vec<String>,
+    /// The blocks of a Minecraft structure, copied as they are to another structure format.
+    blocks: Option<minecraft::Blocks>,
 }
 
 impl LoadedConversion {
@@ -498,8 +578,11 @@ impl LoadedConversion {
         input_format_label: impl Into<String>,
         opts: &ConvertOptions,
     ) -> Result<Self, ConvertError> {
-        let mut parts: Vec<(String, String, PolyMesh)> = scene
-            .placed_nodes()
+        // Keep the order of the script: overlapping blocks depend on it.
+        let mut nodes: Vec<_> = scene.placed_nodes().collect();
+        nodes.sort_by_key(|n| scene.part_order.iter().position(|p| p == n.name));
+        let mut parts: Vec<(String, String, PolyMesh)> = nodes
+            .into_iter()
             .map(|n| {
                 (
                     n.name.to_string(),
@@ -564,6 +647,17 @@ impl LoadedConversion {
                     .map_err(|e| ConvertError::Import(e.to_string()))?;
             }
         }
+        if opts.parts != PartMode::Merge {
+            for (path, frame) in scene.group_transforms() {
+                let mut p = Vec3::from_array(frame.translation);
+                if opts.from_up == UpAxis::YUp {
+                    p = yup_to_zup(p);
+                }
+                out_scene
+                    .set_group_pivot(path, Pivot::Point((p * scale).to_array()))
+                    .map_err(|e| ConvertError::Import(e.to_string()))?;
+            }
+        }
 
         Ok(Self {
             scene: out_scene,
@@ -575,6 +669,7 @@ impl LoadedConversion {
                 UpAxis::Auto | UpAxis::ZUp => "z".into(),
             },
             warnings: Vec::new(),
+            blocks: None,
         })
     }
 }
@@ -656,6 +751,8 @@ fn load_scene_internal(
     };
     let mut detected_source_up: Option<&'static str> = None;
 
+    let mut group_pivots: Vec<(String, Vec3)> = Vec::new();
+    let mut blocks = None;
     let (mut parts, intrinsic_unit): (Vec<(String, String, PolyMesh)>, Option<Unit>) = match format
     {
         Format::Glb => {
@@ -792,6 +889,23 @@ fn load_scene_internal(
             apply_axis_override_if_needed(&mut items, false, opts.from_up);
             (items, None)
         }
+        f if f.is_minecraft() => {
+            let model = base_dir.map(|dir| dir.join(default_part_name));
+            let assets = |kind: &str, id: &str| {
+                minecraft::find_asset(model.as_deref()?, kind, id, minecraft::PACK_DEPTH)
+            };
+            let found = minecraft::import_parts(input, f, &assets).map_err(ConvertError::Import)?;
+            warnings.extend(found.warnings);
+            if opts.from_up != UpAxis::ZUp {
+                group_pivots = found.pivots;
+                blocks = found
+                    .blocks
+                    .filter(|_| opts.from_unit.is_none_or(|u| u == Unit::Meter));
+            }
+            let mut items = found.parts;
+            apply_axis_override_if_needed(&mut items, true, opts.from_up);
+            (items, Some(Unit::Meter))
+        }
         Format::Dxf => {
             let mut mesh =
                 read_dxf_extruded(input, opts.extrude_depth).map_err(ConvertError::Import)?;
@@ -864,7 +978,7 @@ fn load_scene_internal(
                     .into(),
             ));
         }
-        Format::Step | Format::Png => {
+        _ => {
             return Err(ConvertError::FormatCannotImport {
                 format,
                 import_list: format!(".{}", Format::IMPORT_EXTENSIONS.join(", .")),
@@ -940,6 +1054,13 @@ fn load_scene_internal(
                 .map_err(|e| ConvertError::Import(e.to_string()))?;
         }
     }
+    if preserve {
+        for (path, p) in group_pivots {
+            scene
+                .set_group_pivot(&path, Pivot::Point((p * scale).to_array()))
+                .map_err(|e| ConvertError::Import(e.to_string()))?;
+        }
+    }
 
     let source_up = match opts.from_up {
         UpAxis::Auto => detected_source_up.unwrap_or_else(|| opts.from_up.resolved_label(format)),
@@ -953,6 +1074,7 @@ fn load_scene_internal(
         target_unit,
         source_up: source_up.to_string(),
         warnings,
+        blocks,
     })
 }
 
@@ -985,11 +1107,12 @@ pub fn load_scene_from_file(
         None => Format::from_path(input)?,
     };
     ensure_can_import(format)?;
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("mesh");
+    let stem = if format.is_minecraft() {
+        minecraft::file_stem(input)
+    } else {
+        input.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+    };
+    let stem = if stem.trim().is_empty() { "mesh" } else { stem };
 
     #[cfg(not(target_arch = "wasm32"))]
     if format == Format::Blend {
@@ -1172,7 +1295,13 @@ fn export_loaded_bytes(
                     .map_err(|e| ConvertError::Export(e.to_string()))
             }
         }
-        Format::Obj | Format::ThreeMf | Format::Off | Format::Amf | Format::Step => {
+        f if f.is_minecraft() => {
+            let scene = minecraft_scene(scene, format, opts);
+            minecraft::export_scene(&scene, f, "sculta", &opts.minecraft)
+                .map(|e| e.bytes)
+                .map_err(ConvertError::Export)
+        }
+        _ => {
             if export_yup {
                 let mut mapped = scene.map_world_vertices(zup_to_yup);
                 mapped.export_settings = scene.export_settings;
@@ -1188,11 +1317,43 @@ fn export_loaded_bytes(
     }
 }
 
+fn export_minecraft(
+    loaded: &LoadedConversion,
+    format: Format,
+    name: &str,
+    opts: &ConvertOptions,
+) -> Result<minecraft::Exported, ConvertError> {
+    let structure = matches!(format, Format::Schem | Format::Litematic | Format::Nbt);
+    let same = structure && opts.minecraft.blocks.is_none() && opts.to_up.resolves_yup(format);
+    match loaded.blocks.as_ref().filter(|_| same) {
+        Some(blocks) => minecraft::export_blocks(blocks, format, &opts.minecraft),
+        None => {
+            let scene = minecraft_scene(&loaded.scene, format, opts);
+            minecraft::export_scene(&scene, format, name, &opts.minecraft)
+        }
+    }
+    .map_err(ConvertError::Export)
+}
+
+/// The scene the Minecraft exporters expect, which turn Z-up into Y-up themselves.
+fn minecraft_scene<'a>(
+    scene: &'a Scene,
+    format: Format,
+    opts: &ConvertOptions,
+) -> std::borrow::Cow<'a, Scene> {
+    if opts.to_up.resolves_yup(format) {
+        std::borrow::Cow::Borrowed(scene)
+    } else {
+        std::borrow::Cow::Owned(scene.map_world_vertices(yup_to_zup))
+    }
+}
+
 fn build_report(
     loaded: &LoadedConversion,
     output_format: Format,
     opts: &ConvertOptions,
     bytes_written: usize,
+    export_warnings: Vec<String>,
 ) -> Result<ConvertReport, ConvertError> {
     let merged = loaded
         .scene
@@ -1217,7 +1378,12 @@ fn build_report(
         boundary_edges: inv.boundary_edges,
         size: inv.size,
         bytes_written,
-        warnings: loaded.warnings.clone(),
+        warnings: loaded
+            .warnings
+            .iter()
+            .cloned()
+            .chain(export_warnings)
+            .collect(),
     })
 }
 
@@ -1230,8 +1396,18 @@ pub fn export_loaded_to_bytes(
     output_format: Format,
     opts: &ConvertOptions,
 ) -> Result<(Vec<u8>, ConvertReport), ConvertError> {
-    let bytes = export_loaded_bytes(&loaded.scene, output_format, opts)?;
-    let report = build_report(loaded, output_format, opts, bytes.len())?;
+    let (bytes, warnings) = if output_format.is_minecraft() {
+        let mut out = export_minecraft(loaded, output_format, "sculta", opts)?;
+        if out.texture.is_some() {
+            out.warnings
+                .push("the texture is a separate file; export to a path to get it".into());
+        }
+        (out.bytes, out.warnings)
+    } else {
+        let bytes = export_loaded_bytes(&loaded.scene, output_format, opts)?;
+        (bytes, Vec::new())
+    };
+    let report = build_report(loaded, output_format, opts, bytes.len(), warnings)?;
     Ok((bytes, report))
 }
 
@@ -1251,6 +1427,7 @@ pub fn export_loaded_to_file(
     };
     ensure_can_export(output_format)?;
 
+    let mut warnings = Vec::new();
     let bytes_written = match output_format {
         #[cfg(not(target_arch = "wasm32"))]
         Format::Blend => {
@@ -1285,6 +1462,13 @@ pub fn export_loaded_to_file(
                 .map(|m| m.len() as usize)
                 .unwrap_or(0)
         }
+        f if f.is_minecraft() => {
+            let out = export_minecraft(loaded, f, minecraft::file_stem(output), opts)?;
+            let (written, notes) =
+                minecraft::write_files(out, output).map_err(ConvertError::Export)?;
+            warnings = notes;
+            written
+        }
         _ => {
             let bytes = export_loaded_bytes(&loaded.scene, output_format, opts)?;
             if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1301,7 +1485,7 @@ pub fn export_loaded_to_file(
         }
     };
 
-    build_report(loaded, output_format, opts, bytes_written)
+    build_report(loaded, output_format, opts, bytes_written, warnings)
 }
 
 /// Convert in-memory 3D bytes from `from` format to `to` format.

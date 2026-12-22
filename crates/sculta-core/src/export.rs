@@ -4,8 +4,10 @@
 //! analytic B-Rep `.step`/`.stp`, and optional Blender CLI bridge (`.blend`/`.fbx`).
 
 use crate::analytic::ortho_ref_dir;
+use crate::convert::Format;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh, TangentMode, Texture};
+use crate::minecraft;
 use crate::units::Unit;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -3130,12 +3132,38 @@ pub fn export_mesh_bytes_with_unit(
         "vox" => write_vox_bytes(mesh, 32),
         "dxf" => write_dxf_mesh_bytes(&[("mesh", mesh)]),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
+        ext if Format::minecraft(ext).is_some() => {
+            let format = Format::minecraft(ext).ok_or("not a Minecraft format")?;
+            let scene = minecraft::single_part(mesh, unit, "mesh")?;
+            minecraft::export_scene(&scene, format, "mesh", &Default::default()).map(|e| e.bytes)
+        }
         other => Err(unsupported_export_extension(
             "export",
             other,
             &[
-                "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf",
-                "x3d", "wrl", "vox", "dxf", "step", "stp",
+                "glb",
+                "gltf",
+                "obj",
+                "stl",
+                "3mf",
+                "ply",
+                "off",
+                "usda",
+                "usdz",
+                "dae",
+                "amf",
+                "x3d",
+                "wrl",
+                "vox",
+                "schem",
+                "litematic",
+                "nbt",
+                "json",
+                "geo.json",
+                "bbmodel",
+                "dxf",
+                "step",
+                "stp",
             ],
         )),
     }
@@ -3510,6 +3538,12 @@ const MESH_FILE_FORMATS: &[&str] = &[
     "x3d",
     "wrl",
     "vox",
+    "schem",
+    "litematic",
+    "nbt",
+    "json",
+    "geo.json",
+    "bbmodel",
     "dxf",
     "step",
     "stp",
@@ -3518,8 +3552,32 @@ const MESH_FILE_FORMATS: &[&str] = &[
 ];
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
-    "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d",
-    "wrl", "vox", "dxf", "step", "stp", "png", "svg",
+    "glb",
+    "gltf",
+    "blend",
+    "obj",
+    "3mf",
+    "stl",
+    "ply",
+    "off",
+    "usda",
+    "usdz",
+    "dae",
+    "amf",
+    "x3d",
+    "wrl",
+    "vox",
+    "schem",
+    "litematic",
+    "nbt",
+    "json",
+    "geo.json",
+    "bbmodel",
+    "dxf",
+    "step",
+    "stp",
+    "png",
+    "svg",
 ];
 
 /// Check a native mesh or scene file extension without opening the output path.
@@ -3530,11 +3588,11 @@ pub fn validate_export_path(path: &Path, scene: bool) -> Result<(), String> {
     } else {
         ("export", MESH_FILE_FORMATS)
     };
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if formats.iter().any(|fmt| fmt.eq_ignore_ascii_case(ext)) {
+    let ext = Format::path_extension(path);
+    if formats.contains(&ext.as_str()) {
         Ok(())
     } else {
-        Err(unsupported_export_extension(kind, ext, formats))
+        Err(unsupported_export_extension(kind, &ext, formats))
     }
 }
 
@@ -3557,11 +3615,11 @@ pub(crate) fn export_mesh_with_name(
     unit: Unit,
     name: &str,
 ) -> Result<(), String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
+    let ext = Format::path_extension(path);
+    if let Some(format) = Format::minecraft(&ext) {
+        let scene = minecraft::single_part(mesh, unit, name)?;
+        return minecraft::export_to_file(&scene, format, path, &Default::default()).map(|_| ());
+    }
     match ext.as_str() {
         "glb" => write_named_glb(mesh, path, true, unit, name),
         "gltf" => {

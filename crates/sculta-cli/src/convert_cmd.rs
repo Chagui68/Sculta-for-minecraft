@@ -4,7 +4,7 @@ use sculta_core::convert::{
     export_loaded_to_file, load_scene_from_file, ConvertError, ConvertOptions, Encoding, Format,
     LoadedConversion, PartMode, UpAxis,
 };
-use sculta_core::{Pivot, Scene, Unit};
+use sculta_core::{minecraft, Pivot, Scene, Unit};
 use sculta_lang::{eval_script_typed, Dialect};
 use std::path::PathBuf;
 use std::process;
@@ -35,7 +35,7 @@ pub(crate) fn run(args: &[String]) {
             }
             "--from" => {
                 let Some(val) = option_value(args, i) else {
-                    eprintln!("ERR: --from requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend|sculta)");
+                    eprintln!("ERR: --from requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|schem|litematic|nbt|json|geo.json|bbmodel|dxf|svg|blend|sculta)");
                     process::exit(2);
                 };
                 from_fmt_raw = Some(val.trim().trim_start_matches('.').to_ascii_lowercase());
@@ -44,7 +44,7 @@ pub(crate) fn run(args: &[String]) {
             "--to" => {
                 let Some(val) = option_value(args, i) else {
                     eprintln!(
-                        "ERR: --to requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|vox|dxf|step|svg|png|blend|fbx)"
+                        "ERR: --to requires a format (glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|vox|schem|litematic|nbt|json|geo.json|bbmodel|dxf|step|svg|png|blend|fbx)"
                     );
                     process::exit(2);
                 };
@@ -159,6 +159,38 @@ pub(crate) fn run(args: &[String]) {
                     process::exit(2);
                 };
                 opts.voxel_res = res;
+                i += 2;
+            }
+            "--blocks" => {
+                let size = option_value(args, i).and_then(|v| v.parse::<usize>().ok());
+                let Some(size) = size.filter(|n| (1..=512).contains(n)) else {
+                    eprintln!("ERR: --blocks requires an integer in 1..=512");
+                    process::exit(2);
+                };
+                opts.minecraft.blocks = Some(size);
+                i += 2;
+            }
+            "--cubes" => {
+                opts.minecraft.cubes = true;
+                i += 1;
+            }
+            "--mc-version" => {
+                let Some(val) = option_value(args, i) else {
+                    eprintln!("ERR: --mc-version requires a release (e.g. 1.20.1)");
+                    process::exit(2);
+                };
+                opts.minecraft.data_version = minecraft::data_version(val).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--texture" => {
+                let Some(val) = option_value(args, i) else {
+                    eprintln!("ERR: --texture requires a texture id (e.g. mymod:block/lamp)");
+                    process::exit(2);
+                };
+                opts.minecraft.texture = Some(val.to_string());
                 i += 2;
             }
             "--pivot" => {
@@ -313,6 +345,10 @@ pub(crate) fn run(args: &[String]) {
         resolved_outputs.push((out.clone(), fmt));
     }
 
+    if let Err(e) = minecraft::check_textures(out_paths.iter().map(PathBuf::as_path)) {
+        fail_runtime(ConvertError::InvalidOption(e));
+    }
+
     let t0 = Instant::now();
     let loaded = if is_sculta_input {
         let src = match std::fs::read_to_string(&input_path) {
@@ -419,8 +455,13 @@ pub(crate) fn run(args: &[String]) {
                 rep.bytes_written,
             ));
         }
-        for w in &loaded.warnings {
-            eprintln!("WARN: {w}");
+        // Notes about the input repeat in every report.
+        let mut shown: Vec<&String> = Vec::new();
+        for w in reports.iter().flat_map(|(_, rep)| &rep.warnings) {
+            if !shown.contains(&w) {
+                eprintln!("WARN: {w}");
+                shown.push(w);
+            }
         }
     }
 }

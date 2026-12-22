@@ -7,7 +7,7 @@
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
 use sculta_core::invariants::DisplayVolume;
-use sculta_core::{Scene, SceneError};
+use sculta_core::{Format, Scene, SceneError};
 use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
@@ -138,7 +138,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline) or Minecraft .schem/.litematic/.nbt/.json/.geo.json/.bbmodel.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,6 +293,19 @@ fn export_single_path(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    if let Some(format) = Format::minecraft(&Format::path_extension(&path)) {
+        let part = part.or_else(|| scene.last_part_name().filter(|_| !is_scene));
+        let (byte_len, warnings) = scene
+            .export_minecraft(&path, format, part)
+            .map_err(|e| format!("ERR: {e}"))?;
+        scene.mark_exported();
+        let mut msg = format!("OK exported '{p}' ({byte_len} bytes)");
+        for warning in warnings {
+            msg.push_str("\nWARN: ");
+            msg.push_str(&warning);
+        }
+        return Ok((msg, None));
+    }
     if is_scene {
         if ext == "png" {
             let t0 = Instant::now();

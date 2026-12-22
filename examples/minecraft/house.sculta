@@ -1,0 +1,5 @@
+# A small house: 1 metre is 1 block. A part or material named after a block uses that block.
+floor = box(9, 7, 1, z0=0) | mat("minecraft:spruce_planks")
+walls = box(9, 7, 4, z0=1) | cut(box(7, 5, 4, z0=1)) | cut(box(1, 1, 2, at=(0, -3, 2))) | color(0.95, 0.94, 0.9)
+glass = box(3, 1, 1, at=(0, 3, 2.5)) | mat("minecraft:glass_pane[east=true,west=true]")
+roof = extrude2d([(-5.5, 5), (5.5, 5), (0, 10)], -4.5, 4.5) | rot(90, 0, 0) | color(0.55, 0.13, 0.13)

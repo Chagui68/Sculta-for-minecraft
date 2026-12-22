@@ -13,6 +13,7 @@ import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { NO_TEXTURE, exportExt } from "./minecraft.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -74,7 +75,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline) or Minecraft .schem/.litematic/.nbt/.json/.geo.json/.bbmodel.",
       inputSchema: {
         type: "object",
         properties: {
@@ -292,7 +293,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   if (parent && parent !== ".") {
     await mkdir(parent, { recursive: true });
   }
-  const ext = extname(p).replace(/^\./, "").toLowerCase();
+  const ext = exportExt(p);
   if (isScene) {
     const partsCount = Object.keys(session.inspect().parts ?? {}).length;
     if (ext === "png") {
@@ -325,7 +326,8 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     }
     const bytes = session.exportSceneBytes(ext);
     await writeFile(p, bytes);
-    return [`OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})`, null];
+    const note = ext.endsWith("json") ? `\nWARN: ${NO_TEXTURE}` : "";
+    return [`OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})${note}`, null];
   }
 
   const t0 = performance.now();
@@ -352,7 +354,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   const volume = Number(inv.volume);
   const volumeText = volume > 0 && volume < 0.001 ? volume.toExponential(2) : volume.toFixed(3);
   return [
-    `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${volumeText}`,
+    `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${volumeText}${ext.endsWith("json") ? `\nWARN: ${NO_TEXTURE}` : ""}`,
     null,
   ];
 }

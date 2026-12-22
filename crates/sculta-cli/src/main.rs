@@ -1,6 +1,7 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 
-use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
+use sculta_core::convert::load_scene_from_file;
+use sculta_core::{ConvertOptions, Format, LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
 };
@@ -40,8 +41,8 @@ fn command_usage(cmd: &str) -> Option<String> {
         "draw" => format!(
             "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
-        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
-        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
+        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|schem|litematic|nbt|json|geo.json|bbmodel|dxf|svg)>".into(),
+        "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--blocks N] [--cubes] [--mc-version VERSION] [--texture ID] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
@@ -85,6 +86,8 @@ fn print_help() {
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
            sculta convert part.3mf part.glb\n\
+           sculta convert house.sculta house.schem --mc-version 1.20.1\n\
+           sculta convert lamp.sculta lamp.json --texture mymod:block/lamp\n\
            sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
            sculta spec --topic deform     # also: curves, uv, remesh, scene\n\
          \n\
@@ -276,7 +279,7 @@ fn main() {
                 }
             }
             let Some(path_str) = mesh_file else {
-                eprintln!("ERR: `sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, or .svg)");
+                eprintln!("ERR: `sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .schem, .litematic, .nbt, .json, .geo.json, .bbmodel, .dxf, or .svg)");
                 process::exit(2);
             };
             let path = PathBuf::from(&path_str);
@@ -379,6 +382,22 @@ fn main() {
                     .map_err(|e| format!("read {}: {e}", path.display()))
                     .and_then(|bytes| sculta_core::import::read_obj_parts(&bytes))
                     .map(collect_parts),
+                ext if Format::minecraft(ext).is_some() => {
+                    let opts = ConvertOptions {
+                        to_unit: Some(unit),
+                        ..Default::default()
+                    };
+                    load_scene_from_file(&path, None, &opts)
+                        .map_err(|e| e.to_string())
+                        .map(|loaded| {
+                            let nodes = loaded.scene.placed_nodes();
+                            collect_parts(
+                                nodes
+                                    .map(|n| (n.name.to_string(), n.world_mesh().into_owned()))
+                                    .collect(),
+                            )
+                        })
+                }
                 _ => scene
                     .load_asset_mesh_with_opts(&path_str, yup)
                     .map(|mesh| (mesh, Vec::new())),
@@ -761,6 +780,11 @@ fn main() {
                 }
                 process::exit(1);
             };
+            if let Err(e) =
+                sculta_core::minecraft::check_textures(out_paths.iter().map(PathBuf::as_path))
+            {
+                fail_output(e);
+            }
             // Reject an unsupported later format before replacing any earlier output.
             if out_paths.len() > 1 {
                 for out in &out_paths {
@@ -789,6 +813,16 @@ fn main() {
                     };
                     if let Err(e) = res {
                         fail_output(format!("render failed: {e}"));
+                    }
+                } else if let Some(format) = Format::minecraft(&Format::path_extension(out)) {
+                    let part = scene.last_part_name().filter(|_| !export_scene);
+                    match scene.export_minecraft(out, format, part) {
+                        Ok((_, warnings)) => {
+                            for warning in warnings {
+                                eprintln!("WARN: {warning}");
+                            }
+                        }
+                        Err(e) => fail_output(format!("export failed: {e}")),
                     }
                 } else if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {

@@ -1799,8 +1799,32 @@ fn issue_474_unsupported_mesh_exports_name_the_supported_route() {
 
     // Every supported format still writes, and extensions stay case-insensitive.
     for ext in [
-        "glb", "GLB", "gltf", "GLTF", "obj", "Obj", "stl", "3mf", "ply", "off", "usda", "usdz",
-        "dae", "amf", "x3d", "wrl", "vox", "dxf", "step", "stp",
+        "glb",
+        "GLB",
+        "gltf",
+        "GLTF",
+        "obj",
+        "Obj",
+        "stl",
+        "3mf",
+        "ply",
+        "off",
+        "usda",
+        "usdz",
+        "dae",
+        "amf",
+        "x3d",
+        "wrl",
+        "vox",
+        "schem",
+        "litematic",
+        "nbt",
+        "json",
+        "geo.json",
+        "bbmodel",
+        "dxf",
+        "step",
+        "stp",
     ] {
         let bytes = export_mesh_bytes(&mesh, ext).unwrap_or_else(|e| panic!("{ext}: {e}"));
         assert!(!bytes.is_empty(), "{ext}");
@@ -1845,8 +1869,32 @@ fn issue_474_unsupported_scene_exports_name_the_supported_route() {
 
     // Every supported scene format still writes, and extensions stay case-insensitive.
     for ext in [
-        "glb", "GLB", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf",
-        "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg",
+        "glb",
+        "GLB",
+        "gltf",
+        "obj",
+        "stl",
+        "3mf",
+        "ply",
+        "off",
+        "usda",
+        "usdz",
+        "dae",
+        "amf",
+        "x3d",
+        "wrl",
+        "vox",
+        "schem",
+        "litematic",
+        "nbt",
+        "json",
+        "geo.json",
+        "bbmodel",
+        "dxf",
+        "step",
+        "stp",
+        "png",
+        "svg",
     ] {
         let bytes = scene
             .export_scene_bytes(ext)

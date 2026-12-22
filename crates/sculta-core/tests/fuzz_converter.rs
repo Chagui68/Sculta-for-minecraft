@@ -173,6 +173,12 @@ fn fuzz_4000_adversarial_bytes_across_all_importers_zero_panics_zero_nans() {
         Format::X3d,
         Format::Wrl,
         Format::Vox,
+        Format::Schem,
+        Format::Litematic,
+        Format::Nbt,
+        Format::JavaModel,
+        Format::BedrockGeo,
+        Format::BbModel,
         Format::Dxf,
         Format::Svg,
     ];
@@ -349,6 +355,12 @@ fn fuzz_250_random_multi_hop_format_chains_preserve_geometry_and_units() {
         Format::Png,
         Format::Dxf,
         Format::Vox,
+        Format::Schem,
+        Format::Litematic,
+        Format::Nbt,
+        Format::JavaModel,
+        Format::BedrockGeo,
+        Format::BbModel,
     ];
     let units = [
         Unit::Micrometer,

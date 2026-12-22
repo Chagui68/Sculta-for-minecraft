@@ -1,0 +1,6 @@
+# A Minecraft lamp block: 1 metre is 1 block, and 1/16 m is one texture pixel.
+p = 1/16
+base = box(8*p, 8*p, 2*p, z0=0) | color(0.25, 0.25, 0.28)
+pole = box(2*p, 2*p, 8*p, z0=2*p) | color(0.45, 0.45, 0.5)
+arm = box(6*p, 1*p, 1*p, at=(2*p, 0, 11*p)) | rot(0, 22.5, 0) | color(0.45, 0.45, 0.5)
+shade = box(6*p, 6*p, 5*p, z0=10*p) | color(1.0, 0.85, 0.45)

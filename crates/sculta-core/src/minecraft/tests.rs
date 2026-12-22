@@ -1,0 +1,459 @@
+//! Minecraft formats: what a file holds after a trip through Sculta, and what must not be lost.
+
+use super::MinecraftOptions;
+use crate::convert::{
+    convert_bytes, convert_file, load_scene_from_bytes, load_scene_from_file, ConvertOptions,
+    LoadedConversion,
+};
+use crate::invariants::MeshInvariants;
+use crate::math::Vec3;
+use crate::mesh::{Material, Pivot, PolyMesh};
+use crate::minecraft;
+use crate::primitives::{make_box, make_cylinder};
+use crate::render::encode_rgba_png;
+use crate::{Format, Scene};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// A folder of its own per test, emptied by the caller's run id.
+fn folder(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sculta-mc-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 64 x 64 pixels, each of a different colour, so a wrong UV shows a wrong colour.
+fn palette() -> Vec<u8> {
+    let pixels: Vec<u8> = (0..64 * 64)
+        .flat_map(|i: usize| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, 77, 255])
+        .collect();
+    encode_rgba_png(64, 64, &pixels)
+}
+
+fn volume(mesh: &PolyMesh) -> f64 {
+    MeshInvariants::compute(mesh).volume
+}
+
+/// Each face as its corners, position and UV in thousandths, in an order of its own.
+fn faces(scene: &Scene) -> Vec<Vec<[i64; 5]>> {
+    let mut out: Vec<Vec<[i64; 5]>> = Vec::new();
+    for node in scene.placed_nodes() {
+        let mesh = node.world_mesh();
+        for f in &mesh.faces {
+            let mut corners: Vec<[i64; 5]> = (0..f.verts.len())
+                .map(|i| {
+                    let p = mesh.verts[f.verts[i]];
+                    let uv = f.uvs.get(i).copied().unwrap_or_default().map(f64::from);
+                    [p.x, p.y, p.z, uv[0], uv[1]].map(|v| (v * 1e3).round() as i64)
+                })
+                .collect();
+            corners.sort_unstable();
+            out.push(corners);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn assert_same_faces(a: &Scene, b: &Scene, what: &str) {
+    let (a, b) = (faces(a), faces(b));
+    assert_eq!(a.len(), b.len(), "{what}: number of faces");
+    for (a, b) in a.iter().zip(&b) {
+        let close = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .all(|(x, y)| (x - y).abs() <= 1);
+        assert!(close, "{what}: {a:?} became {b:?}");
+    }
+}
+
+/// Turned cubes, turned and flipped textures, and a flat plane.
+fn reference() -> Value {
+    let sides = ["north", "south", "east", "west", "up", "down"];
+    let element = |name: &str, from: [f64; 3], to: [f64; 3], spin: Value, skip: &[&str]| {
+        let faces: serde_json::Map<String, Value> = sides
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !skip.contains(s))
+            .map(|(i, s)| {
+                let (u, v) = ((i % 3 * 5) as f64, (i / 3 * 5) as f64);
+                let uv = if i == 1 {
+                    [u + 4.0, v, u, v + 4.0]
+                } else {
+                    [u, v, u + 4.0, v + 4.0]
+                };
+                (
+                    s.to_string(),
+                    json!({ "uv": uv, "texture": "#t", "rotation": i * 90 % 360 }),
+                )
+            })
+            .collect();
+        json!({ "name": name, "from": from, "to": to, "faces": faces, "rotation": spin })
+    };
+    let spin =
+        |axis: &str, angle: f64| json!({ "origin": [8, 8, 8], "axis": axis, "angle": angle });
+    json!({
+        "textures": { "t": "mymod:block/reference" },
+        "elements": [
+            element("base", [2.0, 0.0, 3.0], [10.0, 6.0, 9.0], Value::Null, &[]),
+            element("tilt", [11.0, 1.0, 2.0], [15.0, 9.0, 5.0], spin("x", 22.5), &[]),
+            element("yaw", [1.0, 0.0, 10.0], [6.0, 4.0, 13.0], spin("y", -45.0), &[]),
+            element("roll", [3.0, 10.0, 3.0], [6.0, 15.0, 11.0], spin("z", 45.0), &["up"]),
+            element("sheet", [6.0, 0.0, 12.0], [12.0, 7.0, 12.0], Value::Null,
+                &["up", "down", "east", "west"]),
+        ],
+    })
+}
+
+#[test]
+fn textured_models_keep_every_corner_in_every_model_format() {
+    let dir = folder("roundtrip");
+    let source = dir.join("reference.json");
+    std::fs::write(&source, reference().to_string()).unwrap();
+    std::fs::write(dir.join("reference.png"), palette()).unwrap();
+    let opts = ConvertOptions::new();
+    let original = load_scene_from_file(&source, None, &opts).unwrap();
+    assert!(original.warnings.is_empty(), "{:?}", original.warnings);
+    assert_eq!(original.scene.placed_nodes().count(), 5);
+
+    for ext in ["json", "geo.json", "bbmodel"] {
+        let copy = dir
+            .join(format!("copy-{}", ext.replace('.', "-")))
+            .join(format!("model.{ext}"));
+        let report = convert_file(&source, &copy, &opts).unwrap();
+        assert!(copy.exists(), "{report:?}");
+        let back = load_scene_from_file(&copy, None, &opts).unwrap();
+        assert_same_faces(&original.scene, &back.scene, ext);
+        let texture = std::fs::read(copy.with_file_name("model.png"));
+        assert_eq!(
+            texture.is_ok(),
+            ext != "bbmodel",
+            "{ext}: only .bbmodel embeds its texture"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_textures_keep_the_uvs_and_are_reported() {
+    let bytes = reference().to_string();
+    let opts = ConvertOptions::new();
+    let loaded = load_scene_from_bytes(bytes.as_bytes(), Format::JavaModel, &opts).unwrap();
+    assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+    assert!(loaded.warnings[0].contains("mymod:block/reference"));
+    let mapped = faces(&loaded.scene)
+        .iter()
+        .flatten()
+        .any(|c| c[3] == 625 || c[3] == 250);
+    assert!(mapped, "the UVs of the file are gone");
+}
+
+#[test]
+fn bones_keep_their_names_parents_and_pivots() {
+    let geometry = json!({
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": { "identifier": "geometry.t", "texture_width": 64, "texture_height": 64 },
+            "bones": [
+                { "name": "root", "pivot": [0, 7, 2] },
+                { "name": "leg", "parent": "root", "pivot": [-1, 7, -3] },
+                { "name": "shin", "parent": "leg", "pivot": [-1, 3, -3], "cubes": [
+                    { "origin": [-2, 0, -4], "size": [2, 3, 2], "uv": [4, 8] },
+                    // Touches the first one along an edge.
+                    { "origin": [-2, 3, -2], "size": [2, 3, 2], "uv": [0, 0] },
+                ]},
+            ],
+        }],
+    });
+    let opts = ConvertOptions::new();
+    let load = |v: &Value| {
+        load_scene_from_bytes(v.to_string().as_bytes(), Format::BedrockGeo, &opts).unwrap()
+    };
+    let loaded = load(&geometry);
+    let settings = MinecraftOptions::default();
+    let out = minecraft::export_scene(&loaded.scene, Format::BedrockGeo, "t", &settings).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back: Value = serde_json::from_slice(&out.bytes).unwrap();
+    // GeckoLib accepts no other version.
+    assert_eq!(back["format_version"], "1.12.0");
+    let bones = back["minecraft:geometry"][0]["bones"].as_array().unwrap();
+    let find = |name: &str| bones.iter().find(|b| b["name"] == name).expect(name);
+    assert_eq!(find("root")["pivot"], json!([0, 7, 2]));
+    assert_eq!(find("leg")["pivot"], json!([-1, 7, -3]));
+    assert_eq!(find("leg")["parent"], "root");
+    assert_eq!(find("shin")["parent"], "leg");
+    assert_eq!(
+        find("shin")["cubes"].as_array().map(Vec::len),
+        Some(2),
+        "cubes that touch"
+    );
+    assert!(find("shin").get("poly_mesh").is_none());
+    assert_same_faces(&loaded.scene, &load(&back).scene, "geo.json");
+}
+
+#[test]
+fn cubes_turned_past_45_degrees_need_no_turned_texture() {
+    let geometry = json!({
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": { "identifier": "geometry.t", "texture_width": 64, "texture_height": 64 },
+            "bones": [{ "name": "b", "pivot": [0, 4, 0], "rotation": [60, 0, 0], "cubes": [
+                { "origin": [-2, 0, -4], "size": [4, 3, 6], "uv": [4, 8] },
+            ]}],
+        }],
+    });
+    let opts = ConvertOptions::new();
+    let bytes = geometry.to_string();
+    let loaded = load_scene_from_bytes(bytes.as_bytes(), Format::BedrockGeo, &opts).unwrap();
+    let settings = MinecraftOptions::default();
+    let out = minecraft::export_scene(&loaded.scene, Format::BedrockGeo, "t", &settings).unwrap();
+    assert!(
+        out.warnings.is_empty(),
+        "GeckoLib rejects it: {:?}",
+        out.warnings
+    );
+}
+
+fn house() -> Scene {
+    let mut scene = Scene::new();
+    let mut part = |name: &str, size: [f64; 3], at: [f64; 3], color: [f32; 4]| {
+        let mut mesh = make_box(size[0], size[1], size[2], 1);
+        mesh.translate(Vec3::from_array(at));
+        let mat_id = mesh.add_material(Material {
+            color,
+            ..Default::default()
+        });
+        mesh.faces.iter_mut().for_each(|f| f.mat_id = mat_id);
+        scene.set_part(name, mesh).unwrap();
+    };
+    part(
+        "minecraft:oak_log[axis=x]",
+        [5.0, 3.0, 1.0],
+        [0.0, 0.0, 0.5],
+        [1.0; 4],
+    );
+    part(
+        "wall",
+        [1.0, 3.0, 2.0],
+        [-2.0, 0.0, 2.0],
+        [0.6, 0.04, 0.04, 1.0],
+    );
+    // Overlaps the wall: the part made last wins.
+    part(
+        "minecraft:glass",
+        [1.0, 1.0, 1.0],
+        [-2.0, 0.0, 2.5],
+        [1.0; 4],
+    );
+    scene
+}
+
+/// Block names by position, counted from the lowest corner.
+fn cells(bytes: &[u8]) -> Vec<([usize; 3], String)> {
+    let regions = super::structure::read(bytes).unwrap();
+    let blocks = super::structure::merged("t", &regions).unwrap();
+    blocks.list()
+}
+
+#[test]
+fn structures_hold_the_same_blocks_in_the_three_formats() {
+    let opts = MinecraftOptions::default();
+    let mut expected = Vec::new();
+    for (x, y, z) in (0..5).flat_map(|x| (0..3).flat_map(move |y| (0..3).map(move |z| (x, y, z)))) {
+        // Sculta's +X is Minecraft's west, so the wall at -2 ends up in the last column.
+        let name = match (x, y, z) {
+            (_, 0, _) => "minecraft:oak_log[axis=x]",
+            (4, 2, 1) => "minecraft:glass",
+            (4, ..) => "minecraft:red_concrete",
+            _ => continue,
+        };
+        expected.push(([x, y, z], name.to_string()));
+    }
+    expected.sort();
+    for format in [Format::Schem, Format::Litematic, Format::Nbt] {
+        let out = minecraft::export_scene(&house(), format, "house", &opts).unwrap();
+        let mut found = cells(&out.bytes);
+        found.sort();
+        assert_eq!(found, expected, "{format}");
+        let back = minecraft::import_parts(&out.bytes, format, &|_, _| None).unwrap();
+        assert_eq!(volume(&back.parts[0].2).round(), 21.0, "{format}");
+    }
+}
+
+#[test]
+fn buried_blocks_survive_from_one_structure_format_to_another() {
+    let mut scene = Scene::new();
+    let mut part = |name: &str, side: f64| {
+        scene.set_part(name, make_box(side, side, side, 1)).unwrap();
+    };
+    part("minecraft:stone", 3.0);
+    part("minecraft:diamond_block", 1.0);
+    let settings = MinecraftOptions::default();
+    let first = minecraft::export_scene(&scene, Format::Schem, "ore", &settings)
+        .unwrap()
+        .bytes;
+    let opts = ConvertOptions::new();
+    let (second, _) = convert_bytes(&first, Format::Schem, Format::Litematic, &opts).unwrap();
+    let (third, _) = convert_bytes(&second, Format::Litematic, Format::Nbt, &opts).unwrap();
+    let original = cells(&first);
+    assert_eq!(
+        original
+            .iter()
+            .filter(|(_, s)| s == "minecraft:diamond_block")
+            .count(),
+        1
+    );
+    assert_eq!(original, cells(&second));
+    assert_eq!(original, cells(&third));
+}
+
+#[test]
+fn round_shapes_become_cubes_where_meshes_do_not_exist() {
+    let mut scene = Scene::new();
+    scene
+        .set_part("pole", make_cylinder(0.25, 1.0, 16, 1))
+        .unwrap();
+    let mut opts = MinecraftOptions::default();
+    let cubes = |scene: &Scene, format, opts: &MinecraftOptions| {
+        let out = minecraft::export_scene(scene, format, "pole", opts).unwrap();
+        let text = String::from_utf8(out.bytes).unwrap();
+        (text.contains("poly_mesh"), out.warnings)
+    };
+    let (mesh, warnings) = cubes(&scene, Format::BedrockGeo, &opts);
+    assert!(mesh && warnings[0].contains("--cubes"), "{warnings:?}");
+    opts.cubes = true;
+    let (mesh, warnings) = cubes(&scene, Format::BedrockGeo, &opts);
+    assert!(
+        !mesh && warnings[0].contains("rebuilt from cubes"),
+        "{warnings:?}"
+    );
+    let (_, warnings) = cubes(&scene, Format::JavaModel, &MinecraftOptions::default());
+    assert!(warnings[0].contains("rebuilt from cubes"), "{warnings:?}");
+}
+
+#[test]
+fn flat_items_take_the_shape_of_their_texture() {
+    // An L of three pixels in a 4 x 4 texture, in two animation frames.
+    let mut pixels = vec![0u8; 4 * 8 * 4];
+    for at in [0, 4, 5] {
+        pixels[at * 4..at * 4 + 4].copy_from_slice(&[200, 100, 50, 255]);
+    }
+    let png = encode_rgba_png(4, 8, &pixels);
+    let model = json!({ "parent": "item/handheld", "textures": { "layer0": "mymod:item/l" } });
+    let assets =
+        |kind: &str, id: &str| (kind == "textures" && id == "mymod:item/l").then(|| png.clone());
+    let found =
+        minecraft::import_parts(model.to_string().as_bytes(), Format::JavaModel, &assets).unwrap();
+    let mesh = &found.parts[0].2;
+    // Three pixels of 1/4 x 1/4 block, 1/16 thick.
+    assert!(
+        (volume(mesh) - 3.0 / 256.0).abs() < 1e-9,
+        "{}",
+        volume(mesh)
+    );
+    let bounds = mesh.aabb();
+    assert!((bounds.max.z - 1.0).abs() < 1e-9 && (bounds.min.z - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn a_texture_painted_by_the_user_is_never_replaced() {
+    let dir = folder("painted");
+    let target = dir.join("lamp.geo.json");
+    let opts = MinecraftOptions::default();
+    let mut scene = house();
+    minecraft::export_to_file(&scene, Format::BedrockGeo, &target, &opts).unwrap();
+    // Untouched since the last export: replaced without a word.
+    scene.set_part("extra", make_box(1.0, 1.0, 1.0, 1)).unwrap();
+    let (_, warnings) =
+        minecraft::export_to_file(&scene, Format::BedrockGeo, &target, &opts).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("kept")), "{warnings:?}");
+
+    let painted = palette();
+    std::fs::write(dir.join("lamp.png"), &painted).unwrap();
+    let (_, warnings) =
+        minecraft::export_to_file(&scene, Format::BedrockGeo, &target, &opts).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("kept")), "{warnings:?}");
+    assert_eq!(std::fs::read(dir.join("lamp.png")).unwrap(), painted);
+    assert!(dir.join("lamp_sculta.png").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn group_pivots_survive_a_conversion() {
+    let mut scene = Scene::new();
+    scene.set_part("arm", make_box(0.2, 0.2, 0.8, 1)).unwrap();
+    scene.set_part_group("arm", "body/shoulder").unwrap();
+    scene
+        .set_group_pivot("body/shoulder", Pivot::Point([0.5, 0.25, 1.5]))
+        .unwrap();
+    let opts = ConvertOptions::new();
+    let loaded = LoadedConversion::from_scene(scene, "sculta", &opts).unwrap();
+    let settings = MinecraftOptions::default();
+    let out = minecraft::export_scene(&loaded.scene, Format::BbModel, "a", &settings).unwrap();
+    let model: Value = serde_json::from_slice(&out.bytes).unwrap();
+    let text = model.to_string();
+    // North is Sculta's front, so X and Y change sign on the way.
+    assert!(text.contains("[-8,24,4]"), "{text}");
+}
+
+#[test]
+fn damaged_files_are_errors_not_panics() {
+    let opts = MinecraftOptions::default();
+    let every = [
+        Format::Schem,
+        Format::Litematic,
+        Format::Nbt,
+        Format::JavaModel,
+        Format::BedrockGeo,
+        Format::BbModel,
+    ];
+    for format in every {
+        let bytes = minecraft::export_scene(&small(), format, "h", &opts)
+            .unwrap()
+            .bytes;
+        for cut in (0..bytes.len()).step_by(bytes.len() / 60 + 1) {
+            let _ = minecraft::import_parts(&bytes[..cut], format, &|_, _| None);
+            let mut flipped = bytes.clone();
+            flipped[cut] ^= 0x55;
+            let _ = minecraft::import_parts(&flipped, format, &|_, _| None);
+        }
+        for junk in [
+            &b""[..],
+            b"{}",
+            b"[]",
+            b"null",
+            b"{\"elements\":[{}]}",
+            &[0x1F, 0x8B, 8],
+        ] {
+            assert!(
+                minecraft::import_parts(junk, format, &|_, _| None).is_err(),
+                "{format}"
+            );
+        }
+    }
+}
+
+fn small() -> Scene {
+    let mesh: PolyMesh = make_box(1.0, 0.5, 1.0, 1);
+    minecraft::single_part(&mesh, Default::default(), "box").unwrap()
+}
+
+#[test]
+fn a_model_that_names_itself_as_parent_ends() {
+    let dir = folder("loop");
+    let models = dir.join("assets/mymod/models/block");
+    std::fs::create_dir_all(&models).unwrap();
+    let path = models.join("a.json");
+    std::fs::write(&path, r#"{"parent":"mymod:block/a"}"#).unwrap();
+    assert!(load_scene_from_file(&path, None, &ConvertOptions::new()).is_err());
+    // A resource id cannot leave the pack.
+    std::fs::write(dir.join("secret.json"), "{}").unwrap();
+    for id in ["mymod:../../../../secret", "..:x", "mymod:/etc/passwd"] {
+        assert!(
+            minecraft::find_asset(&path, "models", id, 12).is_none(),
+            "{id}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -108,7 +108,8 @@ pub fn load_cad_bytes_with_roots(
             Ok(LoadedCadInput::Scene(imported.scene))
         }
         "glb" | "gltf" | "obj" | "stl" | "3mf" | "ply" | "off" | "usda" | "usdz" | "dae"
-        | "amf" | "x3d" | "wrl" | "fbx" | "vox" | "dxf" | "svg" => {
+        | "amf" | "x3d" | "wrl" | "fbx" | "vox" | "schem" | "litematic" | "nbt" | "json"
+        | "bbmodel" | "dxf" | "svg" => {
             let mesh = import_mesh_bytes(bytes, ext).map_err(CadError::InvalidGeometry)?;
             Ok(LoadedCadInput::Mesh(mesh))
         }
@@ -118,7 +119,7 @@ pub fn load_cad_bytes_with_roots(
             eval_sculta_scene(src, roots)
         }
         other => Err(CadError::InvalidOption(format!(
-            "unsupported input extension '.{other}' (supported: .sculta, .step, .stp, .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+            "unsupported input extension '.{other}' (supported: .sculta, .step, .stp, .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .schem, .litematic, .nbt, .json, .bbmodel, .dxf, .svg)"
         ))),
     }
 }
@@ -243,11 +244,12 @@ pub fn export_scene_to_path(scene: &Scene, out: &Path, view: &str, size: usize) 
             Ok(std::fs::metadata(out)?.len() as usize)
         }
         "glb" | "gltf" | "step" | "stp" | "3mf" | "stl" | "obj" | "ply" | "off" | "usda"
-        | "usdz" | "dae" | "amf" | "x3d" | "wrl" | "vox" | "dxf" | "blend" => {
+        | "usdz" | "dae" | "amf" | "x3d" | "wrl" | "vox" | "schem" | "litematic" | "nbt"
+        | "json" | "bbmodel" | "dxf" | "blend" => {
             Ok(scene.export_scene_path(out)?)
         }
         other => Err(CadError::Export(format!(
-            "unsupported export extension '.{other}' (supported: .glb, .gltf, .step, .stp, .3mf, .stl, .obj, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .svg, .png, .blend)"
+            "unsupported export extension '.{other}' (supported: .glb, .gltf, .step, .stp, .3mf, .stl, .obj, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .schem, .litematic, .nbt, .json, .bbmodel, .dxf, .svg, .png, .blend)"
         ))),
     }
 }

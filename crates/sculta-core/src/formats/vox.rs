@@ -276,7 +276,65 @@ fn ray_tri_z_hit(px: f64, py: f64, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
     }
 }
 
-fn face_rgba_u8(mesh: &PolyMesh, fi: usize, fallback: [u8; 4]) -> [u8; 4] {
+/// Call `put(x, y, z, value)` for every cell of the `dims` grid (edge `step`, corner `min`) whose
+/// centre is inside the triangles, by ray parity along Z. `value` comes from the nearest surface.
+pub(crate) fn fill_interior<T: Copy>(
+    tris: &[(Vec3, Vec3, Vec3, T)],
+    min: Vec3,
+    step: f64,
+    dims: [usize; 3],
+    mut put: impl FnMut(usize, usize, usize, T),
+) {
+    let [nx, ny, nz] = dims;
+    let col_x = |ix: usize| min.x + (ix as f64 + 0.5) * step + 1.37e-7 * step;
+    let col_y = |iy: usize| min.y + (iy as f64 + 0.5) * step + 2.11e-7 * step;
+    // Columns a coordinate range can touch, one cell wider than needed: the exact test is below.
+    let span = |lo: f64, hi: f64, origin: f64, n: usize| {
+        let first = ((lo - origin) / step - 1.5).floor().max(0.0) as usize;
+        let last = ((hi - origin) / step + 1.5).ceil().max(0.0) as usize;
+        first.min(n)..last.min(n)
+    };
+    let mut columns: Vec<Vec<(f64, T)>> = vec![Vec::new(); nx * ny];
+    for &(a, b, c, value) in tris {
+        let (min_x, max_x) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+        let (min_y, max_y) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+        for ix in span(min_x, max_x, min.x, nx) {
+            let px = col_x(ix);
+            if px < min_x || px > max_x {
+                continue;
+            }
+            for iy in span(min_y, max_y, min.y, ny) {
+                let py = col_y(iy);
+                if py < min_y || py > max_y {
+                    continue;
+                }
+                if let Some(z) = ray_tri_z_hit(px, py, a, b, c) {
+                    columns[ix * ny + iy].push((z, value));
+                }
+            }
+        }
+    }
+    for (i, hits) in columns.iter_mut().enumerate() {
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for iz in 0..nz {
+            // Nudged like the columns, so a face through cell centres falls on one side.
+            let pz = min.z + (iz as f64 + 0.5) * step + 1.73e-7 * step;
+            let below = hits.partition_point(|&(z, _)| z < pz);
+            if below % 2 == 0 {
+                continue;
+            }
+            // Use the value of the nearest enclosing surface hit.
+            let lower = hits[below - 1];
+            let nearest = match hits.get(below) {
+                Some(&upper) if (upper.0 - pz).abs() < (pz - lower.0).abs() => upper,
+                _ => lower,
+            };
+            put(i / ny, i % ny, iz, nearest.1);
+        }
+    }
+}
+
+pub(crate) fn face_rgba_u8(mesh: &PolyMesh, fi: usize, fallback: [u8; 4]) -> [u8; 4] {
     let f = &mesh.faces[fi];
     let col = if !f.colors.is_empty() {
         let mut s = [0.0f32; 4];
@@ -374,49 +432,9 @@ pub fn write_vox_bytes(mesh: &PolyMesh, max_axis: usize) -> Result<Vec<u8>, Stri
     }
 
     let mut voxels: Vec<(u8, u8, u8, u8)> = Vec::new();
-    let mut hits: Vec<(f64, u8)> = Vec::new();
-    for ix in 0..nx {
-        let px = bb.min.x + (ix as f64 + 0.5) * step + 1.37e-7 * step;
-        for iy in 0..ny {
-            let py = bb.min.y + (iy as f64 + 0.5) * step + 2.11e-7 * step;
-            hits.clear();
-            for &(a, b, c, ci) in &tris {
-                let min_x = a.x.min(b.x).min(c.x);
-                let max_x = a.x.max(b.x).max(c.x);
-                if px < min_x || px > max_x {
-                    continue;
-                }
-                let min_y = a.y.min(b.y).min(c.y);
-                let max_y = a.y.max(b.y).max(c.y);
-                if py < min_y || py > max_y {
-                    continue;
-                }
-                if let Some(zh) = ray_tri_z_hit(px, py, a, b, c) {
-                    hits.push((zh, ci));
-                }
-            }
-            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for iz in 0..nz {
-                let pz = bb.min.z + (iz as f64 + 0.5) * step;
-                let below = hits.partition_point(|&(z, _)| z < pz);
-                if below % 2 == 1 {
-                    // Use the color of the nearest enclosing surface hit.
-                    let ci = if below < hits.len() {
-                        let d_lo = (pz - hits[below - 1].0).abs();
-                        let d_hi = (hits[below].0 - pz).abs();
-                        if d_hi < d_lo {
-                            hits[below].1
-                        } else {
-                            hits[below - 1].1
-                        }
-                    } else {
-                        hits[below - 1].1
-                    };
-                    voxels.push((ix as u8, iy as u8, iz as u8, ci));
-                }
-            }
-        }
-    }
+    fill_interior(&tris, bb.min, step, [nx, ny, nz], |x, y, z, ci| {
+        voxels.push((x as u8, y as u8, z as u8, ci));
+    });
 
     // Fallback for open/sheet meshes where parity scanline found no interior: mark surface cells.
     if voxels.is_empty() {

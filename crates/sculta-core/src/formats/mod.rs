@@ -22,6 +22,7 @@ pub use usd::{
     write_scene_usda_bytes_with_unit, write_scene_usdz_bytes_with_unit, write_usda_bytes_with_unit,
     write_usdz_bytes_with_unit,
 };
+pub(crate) use vox::{face_rgba_u8, fill_interior};
 pub use vox::{read_vox_bytes, read_vox_parts, write_vox_bytes};
 pub use wrl::{read_wrl_bytes, read_wrl_parts, write_scene_wrl_bytes, write_wrl_bytes};
 pub use xml_formats::{

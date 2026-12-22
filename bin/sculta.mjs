@@ -8,6 +8,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { loadSculta } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { NO_TEXTURE, exportExt } from "./minecraft.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -273,7 +274,7 @@ async function main() {
     if (outPaths.length > 1) {
       const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
       for (const path of outPaths) {
-        const ext = extname(path).slice(1).toLowerCase();
+        const ext = exportExt(path);
         if (supported.has(ext)) continue;
         try {
           if (exportScene) session.exportSceneBytes(ext);
@@ -306,7 +307,7 @@ async function main() {
     if (renderPath) outPaths.push(renderPath);
     let pngBytes;
     for (const outPath of outPaths) {
-      const ext = extname(outPath).replace(/^\./, "").toLowerCase();
+      const ext = exportExt(outPath);
       if (ext === "png") {
         pngBytes ??= exportScene
           ? session.exportScenePngBytes(renderSize, renderView)
@@ -317,6 +318,7 @@ async function main() {
         const bytes = exportScene ? session.exportSceneBytes(format) : session.exportBytes(format);
         if (ext === "blend") await writeBlendFromGlbBytes(bytes, outPath);
         else await writeFile(outPath, bytes);
+        if (ext.endsWith("json")) process.stderr.write(`WARN: ${NO_TEXTURE}\n`);
       }
     }
     if (drawPath) {

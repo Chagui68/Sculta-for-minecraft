@@ -1967,6 +1967,50 @@ impl BitWriter {
     }
 }
 
+/// Raw RFC 1951 stream: one fixed-Huffman block with greedy matches in the 32 KiB window.
+pub(crate) fn deflate_fixed(raw: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new(raw.len() / 4 + 64);
+    bw.write_bits_lsb(0b011, 3); // BFINAL = 1, BTYPE = 01
+                                 // Position + 1 of the last occurrence of each 3-byte hash; 0 means none.
+    let mut last = vec![0usize; 1 << 15];
+    let mut i = 0;
+    while i < raw.len() {
+        let mut matched = None;
+        if let Some(&[a, b, c]) = raw.get(i..i + 3) {
+            let key = u32::from_le_bytes([a, b, c, 0]);
+            let slot = &mut last[(key.wrapping_mul(0x9E37_79B1) >> 17) as usize];
+            let prev = std::mem::replace(slot, i + 1);
+            if prev > 0 && i + 1 - prev <= 32768 && raw[prev - 1..prev + 2] == [a, b, c] {
+                let dist = i + 1 - prev;
+                matched = Some((match_len_word(raw, i, dist, (raw.len() - i).min(258)), dist));
+            }
+        }
+        if let Some((len, dist)) = matched {
+            bw.write_match(len, dist);
+            i += len;
+        } else {
+            bw.write_fixed_lit(u16::from(raw[i]));
+            i += 1;
+        }
+    }
+    bw.write_fixed_lit(256);
+    bw.finish()
+}
+
+/// Encode an RGBA8 image, row by row from the top, as PNG.
+pub(crate) fn encode_rgba_png(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
+    encode_png(&Framebuffer {
+        w,
+        h,
+        rgb: rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        alpha: rgba.chunks_exact(4).map(|p| p[3]).collect(),
+        zbuf: Vec::new(),
+    })
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
 fn encode_png(fb: &Framebuffer) -> Vec<u8> {

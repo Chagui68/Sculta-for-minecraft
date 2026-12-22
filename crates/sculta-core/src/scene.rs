@@ -5,6 +5,7 @@ use crate::boolean::{
     boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck,
     ToolNudge, BOOLEAN_APPROXIMATE_CODE,
 };
+use crate::convert::Format;
 use crate::export_opts::{
     export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named,
     ExportSettings, GlbOptions,
@@ -15,6 +16,7 @@ use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Pivot, PolyMesh};
+use crate::minecraft::{self, MinecraftOptions};
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
@@ -156,7 +158,7 @@ struct SceneSnapshot {
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
-    part_order: Vec<String>,
+    pub(crate) part_order: Vec<String>,
     op_counter: u32,
     unit: Unit,
     export_settings: ExportSettings,
@@ -204,7 +206,7 @@ pub struct Scene {
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     /// Live part names in assignment order, newest last.
-    part_order: Vec<String>,
+    pub(crate) part_order: Vec<String>,
     history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
@@ -411,7 +413,8 @@ impl Scene {
         });
         let is_gltf = ext.is_some_and(|e| e.eq_ignore_ascii_case("gltf"));
         let is_3mf = ext.is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
-        let mut declared_unit: Option<Unit> = None;
+        let is_minecraft = ext.and_then(Format::minecraft).is_some();
+        let mut declared_unit: Option<Unit> = is_minecraft.then_some(Unit::Meter);
         let mut mesh = if is_glb {
             declared_unit = Some(Unit::Meter);
             crate::import::read_glb_with_warnings(&self.glb_source(path_or_key)?, yup, warnings)?
@@ -1225,16 +1228,46 @@ impl Scene {
             "svg" => self
                 .export_blueprint_svg_scene_string()
                 .map(String::into_bytes),
-            other => Err(SceneError::OpFailed(
-                crate::export::unsupported_export_extension(
-                    "scene export",
-                    other,
-                    &[
-                        "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae",
-                        "amf", "x3d", "wrl", "vox", "dxf", "step", "stp", "png", "svg",
-                    ],
-                ),
-            )),
+            other => match Format::minecraft(other) {
+                Some(format) => {
+                    minecraft::export_scene(self, format, "sculta", &MinecraftOptions::default())
+                        .map(|out| out.bytes)
+                        .map_err(SceneError::OpFailed)
+                }
+                None => Err(SceneError::OpFailed(
+                    crate::export::unsupported_export_extension(
+                        "scene export",
+                        other,
+                        &[
+                            "glb",
+                            "gltf",
+                            "obj",
+                            "stl",
+                            "3mf",
+                            "ply",
+                            "off",
+                            "usda",
+                            "usdz",
+                            "dae",
+                            "amf",
+                            "x3d",
+                            "wrl",
+                            "vox",
+                            "schem",
+                            "litematic",
+                            "nbt",
+                            "json",
+                            "geo.json",
+                            "bbmodel",
+                            "dxf",
+                            "step",
+                            "stp",
+                            "png",
+                            "svg",
+                        ],
+                    ),
+                )),
+            },
         }
     }
 
@@ -1244,11 +1277,10 @@ impl Scene {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_scene_path(&self, path: &Path) -> Result<usize, SceneError> {
         self.require_unperturbed_session()?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_lowercase())
-            .unwrap_or_default();
+        let ext = Format::path_extension(path);
+        if let Some(format) = Format::minecraft(&ext) {
+            return self.export_minecraft(path, format, None).map(|(n, _)| n);
+        }
         match ext.as_str() {
             "blend" => {
                 let bytes = self.export_scene_glb_bytes(true)?;
@@ -1273,6 +1305,24 @@ impl Scene {
                 ),
             )),
         }
+    }
+
+    /// Export the whole scene, or one part of it, in a Minecraft format. Returns the bytes
+    /// written and what the format could not keep.
+    pub fn export_minecraft(
+        &self,
+        path: &Path,
+        format: Format,
+        part: Option<&str>,
+    ) -> Result<(usize, Vec<String>), SceneError> {
+        self.require_unperturbed_session()?;
+        let opts = MinecraftOptions::default();
+        let exported = match part {
+            Some(name) => minecraft::single_part(self.get_part(name)?, self.unit, name)
+                .and_then(|scene| minecraft::export_to_file(&scene, format, path, &opts)),
+            None => minecraft::export_to_file(self, format, path, &opts),
+        };
+        exported.map_err(SceneError::OpFailed)
     }
 
     pub fn part_names(&self) -> Vec<String> {
@@ -1842,7 +1892,7 @@ impl Scene {
 
     // A rotated instance can have a tighter box than its transformed prototype AABB.
     // Visit its vertices once and share the result across all interested ancestors.
-    fn group_transforms(&self) -> BTreeMap<&str, Trs> {
+    pub(crate) fn group_transforms(&self) -> BTreeMap<&str, Trs> {
         let mut frames: BTreeMap<_, _> = self
             .group_frames
             .iter()

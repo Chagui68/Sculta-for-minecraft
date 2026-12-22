@@ -491,7 +491,7 @@ fn pipe_load_of_a_step_file_names_the_sculta_cad_import() {
         let _ = std::fs::remove_file(&path);
         assert!(
             e.contains(
-                "(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+                "(supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .schem, .litematic, .nbt, .json, .geo.json, .bbmodel, .dxf, .svg)"
             ),
             "{e}"
         );

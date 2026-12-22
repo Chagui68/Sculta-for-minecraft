@@ -3,8 +3,10 @@
 //! `.dxf`, `.svg`).
 //! Designed for fast, deterministic headless processing & CAD round-tripping.
 
+use crate::convert::Format;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{Material, PolyMesh, Texture};
+use crate::minecraft;
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -2494,11 +2496,14 @@ pub fn import_mesh_bytes_with_opts(
         }
         "fbx" => read_fbx_bytes(bytes),
         "vox" => read_vox_bytes(bytes),
+        ext if Format::minecraft(ext).is_some() => {
+            minecraft::import_merged(bytes, ext, &|_, _| None)
+        }
         "dxf" => read_dxf_extruded(bytes, 1.0),
         "svg" => read_svg_extruded(bytes, 1.0),
         other => {
             let mut error = format!(
-                "unsupported import extension '.{other}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)"
+                "unsupported import extension '.{other}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .schem, .litematic, .nbt, .json, .geo.json, .bbmodel, .dxf, .svg)"
             );
             if let Some(hint) = step_import_hint(other) {
                 error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
@@ -2526,6 +2531,11 @@ pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh,
             yup,
             &mut GlbImportWarnings::default(),
         );
+    }
+    if Format::minecraft(ext).is_some() {
+        // Scripts may be confined to a folder: only look for textures next to the model.
+        let assets = |kind: &str, id: &str| minecraft::find_asset(path, kind, id, 1);
+        return minecraft::import_merged(&bytes, ext, &assets);
     }
     import_mesh_bytes_with_opts(&bytes, ext, yup)
 }
