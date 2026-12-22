@@ -928,10 +928,17 @@ fn main() {
             }
             let fail_output = |msg: String| -> ! {
                 if as_json {
-                    write_stdout_line(
-                        &serde_json::json!({ "ok": false, "error": msg }).to_string(),
-                    );
+                    let mut payload = serde_json::json!({ "ok": false, "error": msg });
+                    if !obs.warnings.is_empty() {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("warnings".into(), serde_json::json!(obs.warnings));
+                        }
+                    }
+                    write_stdout_line(&payload.to_string());
                 } else {
+                    for warning in &obs.warnings {
+                        eprintln!("WARN: {warning}");
+                    }
                     eprintln!("ERR: {msg}");
                 }
                 process::exit(1);

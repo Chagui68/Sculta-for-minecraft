@@ -240,6 +240,15 @@ impl<'a> StepWriter<'a> {
         id
     }
 
+    fn write_id_list(&mut self, ids: &[usize]) {
+        for (i, &eid) in ids.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            let _ = write!(self.out, "#{eid}");
+        }
+    }
+
     fn bspline_cubic_curve(
         &mut self,
         ctrl_pts: &[Vec3],
@@ -251,18 +260,25 @@ impl<'a> StepWriter<'a> {
         for &p in ctrl_pts {
             cp_ids.push(self.point(p));
         }
-        let cp_list: Vec<String> = cp_ids.iter().map(|id| format!("#{id}")).collect();
-        let mult_list: Vec<String> = mults.iter().map(|m| m.to_string()).collect();
-        let knot_list: Vec<String> = knots.iter().map(|u| format!("{u:.10}")).collect();
         let closed_flag = if closed { ".T." } else { ".F." };
         let id = self.alloc();
-        let _ = writeln!(
-            self.out,
-            "#{id}=B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,{closed_flag},.F.,({}),({}),.UNSPECIFIED.);",
-            cp_list.join(","),
-            mult_list.join(","),
-            knot_list.join(","),
-        );
+        let _ = write!(self.out, "#{id}=B_SPLINE_CURVE_WITH_KNOTS('',3,(");
+        self.write_id_list(&cp_ids);
+        let _ = write!(self.out, "),.UNSPECIFIED.,{closed_flag},.F.,(");
+        for (i, &m) in mults.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            let _ = write!(self.out, "{m}");
+        }
+        self.out.push_str("),(");
+        for (i, &u) in knots.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            let _ = write!(self.out, "{u:.10}");
+        }
+        self.out.push_str("),.UNSPECIFIED.);\n");
         id
     }
 
@@ -284,8 +300,9 @@ impl<'a> StepWriter<'a> {
 
     fn edge_loop(&mut self, oe_ids: &[usize]) -> usize {
         let id = self.alloc();
-        let list: Vec<String> = oe_ids.iter().map(|e| format!("#{e}")).collect();
-        let _ = writeln!(self.out, "#{id}=EDGE_LOOP('',({}));", list.join(","));
+        let _ = write!(self.out, "#{id}=EDGE_LOOP('',(");
+        self.write_id_list(oe_ids);
+        self.out.push_str("));\n");
         id
     }
 
@@ -308,13 +325,10 @@ impl<'a> StepWriter<'a> {
 
     fn advanced_face(&mut self, bound_ids: &[usize], surf_id: usize, same_sense: bool) -> usize {
         let id = self.alloc();
-        let list: Vec<String> = bound_ids.iter().map(|b| format!("#{b}")).collect();
         let ss = if same_sense { ".T." } else { ".F." };
-        let _ = writeln!(
-            self.out,
-            "#{id}=ADVANCED_FACE('',({}),#{surf_id},{ss});",
-            list.join(",")
-        );
+        let _ = write!(self.out, "#{id}=ADVANCED_FACE('',(");
+        self.write_id_list(bound_ids);
+        let _ = writeln!(self.out, "),#{surf_id},{ss});");
         id
     }
 }
@@ -1062,8 +1076,9 @@ pub(crate) fn append_analytic_step_solid(
 
     let sh_id = w.alloc();
     let msb_id = w.alloc();
-    let f_list: Vec<String> = face_ids.iter().map(|id| format!("#{id}")).collect();
-    let _ = writeln!(w.out, "#{sh_id}=CLOSED_SHELL('',({}));", f_list.join(","));
+    let _ = write!(w.out, "#{sh_id}=CLOSED_SHELL('',(");
+    w.write_id_list(&face_ids);
+    w.out.push_str("));\n");
     let _ = writeln!(
         w.out,
         "#{msb_id}=MANIFOLD_SOLID_BREP('{}',#{sh_id});",
@@ -2180,8 +2195,9 @@ fn emit_full_torus_solid(
 
     let sh_id = w.alloc();
     let msb_id = w.alloc();
-    let f_list: Vec<String> = f_ids.iter().map(|id| format!("#{id}")).collect();
-    let _ = writeln!(w.out, "#{sh_id}=CLOSED_SHELL('',({}));", f_list.join(","));
+    let _ = write!(w.out, "#{sh_id}=CLOSED_SHELL('',(");
+    w.write_id_list(&f_ids);
+    w.out.push_str("));\n");
     let _ = writeln!(
         w.out,
         "#{msb_id}=MANIFOLD_SOLID_BREP('{}',#{sh_id});",

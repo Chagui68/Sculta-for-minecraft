@@ -12,6 +12,7 @@
 
 pub mod analytic;
 pub mod animation;
+mod bevel_pro;
 pub mod boolean;
 #[doc(hidden)]
 pub mod bvh4;

@@ -1384,6 +1384,30 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "rel-escape.glb")), false);
   assert.ok(existsSync(join(outsideDir, "rel.jsonl")), "the journal must stay in the launch folder");
   assert.equal(existsSync(join(rootDir, "rel.jsonl")), false);
+  // #849: output failure after eval must still surface eval warnings (e.g. public mesh list -> empty scene).
+  const warnErrOut = join(tmp, "warn-err.obj");
+  const warnErrScript = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n";
+  const warnErrText = spawnSync(
+    process.execPath,
+    [join(ROOT, "bin", "sculta.mjs"), "eval", "--scene", "--out", warnErrOut],
+    { input: warnErrScript, encoding: "utf-8" }
+  );
+  assert.equal(warnErrText.status, 1, warnErrText.stderr);
+  assert.match(warnErrText.stderr, /WARN:.*holds a list of meshes.*union\(\[\.\.\.\]\)/);
+  assert.match(warnErrText.stderr, /ERR:.*scene has no parts to export/);
+  const warnErrJson = spawnSync(
+    process.execPath,
+    [join(ROOT, "bin", "sculta.mjs"), "eval", "--scene", "--json", "--out", warnErrOut],
+    { input: warnErrScript, encoding: "utf-8" }
+  );
+  assert.equal(warnErrJson.status, 1, warnErrJson.stdout);
+  const warnErrParsed = JSON.parse(warnErrJson.stdout);
+  assert.equal(warnErrParsed.ok, false);
+  assert.match(warnErrParsed.error, /scene has no parts to export/);
+  assert.ok(
+    Array.isArray(warnErrParsed.warnings) && warnErrParsed.warnings.some((w) => w.includes("holds a list of meshes")),
+    warnErrJson.stdout
+  );
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

@@ -2475,27 +2475,33 @@ impl LocalPatch {
         out.verts = verts;
 
         let kept_len = self.keep.len();
-        let mut kept_faces = Vec::with_capacity(kept_len + prep.patch_faces.len());
         let mut kept_op_ids = Vec::with_capacity(kept_len);
         let mut removed_patch = Vec::with_capacity(self.patch.len());
         let mut saved_attrs: Vec<SavedFaceAttr> = Vec::new();
+        let mut a_faces = std::mem::take(&mut a.faces);
+        let orig_len = a_faces.len();
         let mut ki = 0usize;
-        for (fi, mut f) in a.faces.drain(..).enumerate() {
+        for fi in 0..orig_len {
             if ki < kept_len && self.keep[ki] == fi {
+                if ki != fi {
+                    a_faces.swap(ki, fi);
+                }
+                let f = &mut a_faces[ki];
                 kept_op_ids.push(f.op_id);
                 if !f.uvs.is_empty() {
                     saved_attrs.push((ki, std::mem::take(&mut f.uvs)));
                 }
                 f.op_id = op_id;
-                kept_faces.push(f);
                 ki += 1;
             } else {
+                let f = std::mem::replace(&mut a_faces[fi], Face::new(SmallVec::new(), 0, 0));
                 removed_patch.push((fi, f));
             }
         }
         debug_assert_eq!(ki, kept_len);
-        kept_faces.extend(prep.patch_faces);
-        out.faces = kept_faces;
+        a_faces.truncate(kept_len);
+        a_faces.extend(prep.patch_faces);
+        out.faces = a_faces;
 
         // Record inverse compaction map for `0..orig_nv` only if `compact_unused_verts` will drop any vertex.
         let pre_nv = out.verts.len();
@@ -3397,6 +3403,7 @@ fn unfold_coplanar_slivers(
                     && !flipped_face[f2]
                     && mesh.faces[f1].mat_id == mesh.faces[f2].mat_id
                     && mesh.faces[f1].op_id == mesh.faces[f2].op_id
+                    && mesh.faces[f1].lineage == mesh.faces[f2].lineage
                 {
                     let a = mesh.faces[f1].verts[e1];
                     let b = mesh.faces[f1].verts[(e1 + 1) % 3];
@@ -3853,7 +3860,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen, pinned: &[bool]) -> 
             let mat0 = mesh.faces[v_faces[u][0] as usize].mat_id;
             let mut skip = false;
             // The source face of the faces in each plane; see the check below.
-            let mut plane_srcs: SmallVec<[(Vec3, u32); 2]> = SmallVec::new();
+            let mut plane_srcs: SmallVec<[(Vec3, u32, LineageId); 2]> = SmallVec::new();
             for &fi32 in &v_faces[u] {
                 let fi = fi32 as usize;
                 if mesh.faces[fi].mat_id != mat0 {
@@ -3882,15 +3889,18 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen, pinned: &[bool]) -> 
                     planes.push(n);
                 }
                 // A collapse reshapes the faces of one plane among themselves; between two source
-                // faces, one of them colored, that would stretch one face's colors over the other.
+                // faces with distinct lineages (or a colored source), that would cross a chart boundary.
                 let src = mesh.faces[fi].op_id;
-                match plane_srcs.iter().find(|(p, _)| p.dot(n) > 1.0 - 1e-6) {
-                    Some(&(_, s)) if s != src && (s | src) & COLOR_SRC_BIT != 0 => {
+                let lin = mesh.faces[fi].lineage;
+                match plane_srcs.iter().find(|(p, _, _)| p.dot(n) > 1.0 - 1e-6) {
+                    Some(&(_, s, l))
+                        if l != lin || (s != src && (s | src) & COLOR_SRC_BIT != 0) =>
+                    {
                         skip = true;
                         break;
                     }
                     Some(_) => {}
-                    None => plane_srcs.push((n, src)),
+                    None => plane_srcs.push((n, src, lin)),
                 }
             }
             if skip || planes.is_empty() || surfs.len() > planes.len() {
@@ -5106,6 +5116,350 @@ pub fn boolean_op(
 ) -> Result<PolyMesh, String> {
     let (res, _) = boolean_op_with_certs(a, None, b, op, b_name, op_id, true)?;
     Ok(res)
+}
+
+/// Which input operand and face produced an output face of a Boolean operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BooleanSource {
+    /// Face at index `usize` in the base (`a`) mesh.
+    Base(usize),
+    /// Face at index `usize` in the tool (`b`) mesh.
+    Tool(usize),
+}
+
+/// Source-face barycentric sample for one output face corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerSample {
+    /// Local corner indices (within the source face's `verts`) of the source triangle.
+    pub indices: [usize; 3],
+    /// Barycentric weights corresponding to `indices`.
+    pub weights: [f64; 3],
+}
+
+/// Boolean operation returning each output face's originating operand face and retaining
+/// interpolated per-corner UVs for mapped source faces.
+///
+/// Rejects incomplete UV arrays on either operand, tool perturbations, and output corners
+/// outside their source polygon tolerance. Untouched planar base quads are restored with
+/// their original winding and UVs.
+pub fn boolean_op_with_uvs(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<(PolyMesh, Vec<BooleanSource>), String> {
+    boolean_op_with_corner_map(a, b, op, b_name, op_id, |_, _| {})
+}
+
+/// Like [`boolean_op_with_uvs`], and also invokes `on_corner(source, sample)` once per corner
+/// of each output face in output face/corner order. Samples are emitted only after every corner
+/// passes source-polygon validation; on error, `on_corner` is never called.
+pub fn boolean_op_with_corner_map<F>(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+    mut on_corner: F,
+) -> Result<(PolyMesh, Vec<BooleanSource>), String>
+where
+    F: FnMut(BooleanSource, CornerSample),
+{
+    for (label, mesh) in [("base", a), ("tool", b)] {
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
+                return Err(format!(
+                    "incomplete UV array on {label} face {fi}: {} UVs for {} vertices",
+                    f.uvs.len(),
+                    f.verts.len()
+                ));
+            }
+        }
+    }
+
+    let a_n = a.faces.len();
+    let b_n = b.faces.len();
+    let mut a_tagged = a.clone();
+    let mut b_tagged = b.clone();
+    for (i, f) in a_tagged.faces.iter_mut().enumerate() {
+        f.lineage = (i as u64) + 1;
+    }
+    for (j, f) in b_tagged.faces.iter_mut().enumerate() {
+        f.lineage = (a_n as u64) + (j as u64) + 1;
+    }
+
+    let (mut out, nudges) =
+        with_tool_nudge_report(|| boolean_op(&a_tagged, &b_tagged, op, b_name, op_id))?;
+    if !nudges.is_empty() {
+        return Err(tool_nudge_warning(&nudges)
+            .unwrap_or_else(|| "boolean required tool perturbation".into()));
+    }
+
+    let mut sources: Vec<BooleanSource> = Vec::with_capacity(out.faces.len());
+    for f in &mut out.faces {
+        let raw = f.lineage;
+        if raw >= 1 && (raw - 1) < a_n as u64 {
+            let idx = (raw - 1) as usize;
+            f.lineage = a.faces[idx].lineage;
+            sources.push(BooleanSource::Base(idx));
+        } else if raw > a_n as u64 && (raw - 1 - a_n as u64) < b_n as u64 {
+            let idx = (raw - 1 - a_n as u64) as usize;
+            f.lineage = b.faces[idx].lineage;
+            sources.push(BooleanSource::Tool(idx));
+        } else {
+            return Err(format!(
+                "boolean output face has unrecognized source lineage {raw}"
+            ));
+        }
+    }
+
+    // Compute a characteristic length scale for tolerances.
+    let mut bb = Aabb::empty();
+    for &p in &a.verts {
+        bb.include(p);
+    }
+    for &p in &b.verts {
+        bb.include(p);
+    }
+    let scale = bb.size().len().max(1.0);
+    let quad_pos_tol = 1e-5 * scale;
+    let corner_dist_tol_sq = (1e-4 * scale).powi(2);
+
+    // Restore untouched planar base quads before computing corner samples.
+    let mut restored_quad_flags =
+        restore_untouched_base_quads(a, &mut out, &mut sources, quad_pos_tol);
+
+    // Precompute triangulations on demand per source face.
+    type SrcTriList = Vec<([usize; 3], [Vec3; 3])>;
+    let mut base_tris: Vec<Option<SrcTriList>> = vec![None; a_n];
+    let mut tool_tris: Vec<Option<SrcTriList>> = vec![None; b_n];
+
+    let total_corners: usize = out.faces.iter().map(|f| f.verts.len()).sum();
+    let mut pending_samples: Vec<(BooleanSource, CornerSample)> = Vec::with_capacity(total_corners);
+
+    for (fi, (&src, is_restored_quad)) in sources
+        .iter()
+        .zip(restored_quad_flags.iter_mut())
+        .enumerate()
+    {
+        let (src_mesh, src_idx, cache_slot) = match src {
+            BooleanSource::Base(i) => (a, i, &mut base_tris[i]),
+            BooleanSource::Tool(j) => (b, j, &mut tool_tris[j]),
+        };
+        let src_face = &src_mesh.faces[src_idx];
+        let tris = cache_slot.get_or_insert_with(|| {
+            src_mesh
+                .triangulate_face_corners(src_idx)
+                .into_iter()
+                .map(|c| (c, c.map(|ci| src_mesh.verts[src_face.verts[ci]])))
+                .collect()
+        });
+        if tris.is_empty() {
+            return Err(format!("source face {src_idx} has no valid triangulation"));
+        }
+
+        let has_uvs = !src_face.uvs.is_empty();
+        let n_corners = out.faces[fi].verts.len();
+        let mut face_uvs = if has_uvs {
+            Vec::with_capacity(n_corners)
+        } else {
+            Vec::new()
+        };
+
+        if *is_restored_quad && n_corners == 4 && src_face.verts.len() == 4 {
+            // Exact 1:1 corner correspondence with the untouched base quad.
+            for k in 0..4 {
+                let sample = tris
+                    .iter()
+                    .find_map(|(indices, _)| {
+                        indices.iter().position(|&c| c == k).map(|pos| {
+                            let mut weights = [0.0; 3];
+                            weights[pos] = 1.0;
+                            CornerSample {
+                                indices: *indices,
+                                weights,
+                            }
+                        })
+                    })
+                    .ok_or_else(|| format!("corner {k} missing from source quad {src_idx}"))?;
+                pending_samples.push((src, sample));
+            }
+            if has_uvs {
+                face_uvs.extend_from_slice(&src_face.uvs);
+            }
+        } else {
+            for &vi in &out.faces[fi].verts {
+                let p = out.verts[vi];
+                let mut best: Option<(f64, CornerSample)> = None;
+                for (indices, tri_pts) in tris.iter() {
+                    let Some((dist_sq, weights)) =
+                        crate::spatial::closest_barycentric_on_tri(p, tri_pts)
+                    else {
+                        continue;
+                    };
+                    if best.is_none_or(|(bd, _)| dist_sq < bd) {
+                        best = Some((
+                            dist_sq,
+                            CornerSample {
+                                indices: *indices,
+                                weights,
+                            },
+                        ));
+                    }
+                }
+                let Some((dist_sq, sample)) = best else {
+                    return Err("corner outside source polygon".into());
+                };
+                if dist_sq > corner_dist_tol_sq {
+                    return Err(format!(
+                        "corner outside source polygon (dist {:.3e} > tol {:.3e})",
+                        dist_sq.sqrt(),
+                        corner_dist_tol_sq.sqrt()
+                    ));
+                }
+                if has_uvs {
+                    let u0 = src_face.uvs[sample.indices[0]];
+                    let u1 = src_face.uvs[sample.indices[1]];
+                    let u2 = src_face.uvs[sample.indices[2]];
+                    let w = sample.weights;
+                    let u =
+                        (w[0] * u0[0] as f64 + w[1] * u1[0] as f64 + w[2] * u2[0] as f64) as f32;
+                    let v =
+                        (w[0] * u0[1] as f64 + w[1] * u1[1] as f64 + w[2] * u2[1] as f64) as f32;
+                    face_uvs.push([u, v]);
+                }
+                pending_samples.push((src, sample));
+            }
+        }
+
+        if has_uvs {
+            out.faces[fi].uvs = face_uvs;
+        }
+    }
+
+    for (src, sample) in pending_samples {
+        on_corner(src, sample);
+    }
+    Ok((out, sources))
+}
+
+/// Restore pairs of sibling triangles originating from an untouched planar 4-vertex base face
+/// back into a single oriented quad matching the base face's boundary and winding.
+/// Returns a per-output-face mask indicating which output faces are restored quads.
+fn restore_untouched_base_quads(
+    base: &PolyMesh,
+    out: &mut PolyMesh,
+    sources: &mut Vec<BooleanSource>,
+    pos_tol: f64,
+) -> Vec<bool> {
+    let mut base_buckets: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); base.faces.len()];
+    for (fi, &src) in sources.iter().enumerate() {
+        if let BooleanSource::Base(bi) = src {
+            if base_buckets[bi].len() <= 2 {
+                base_buckets[bi].push(fi);
+            }
+        }
+    }
+
+    let nf = out.faces.len();
+    let mut removed = vec![false; nf];
+    let mut restored_flags = vec![false; nf];
+
+    for (bi, bucket) in base_buckets.iter().enumerate() {
+        if bucket.len() != 2 {
+            continue;
+        }
+        let src_face = &base.faces[bi];
+        if src_face.verts.len() != 4 || !src_face.colors.is_empty() {
+            continue;
+        }
+        let fi0 = bucket[0];
+        let fi1 = bucket[1];
+        let f0 = &out.faces[fi0];
+        let f1 = &out.faces[fi1];
+        if f0.verts.len() != 3 || f1.verts.len() != 3 {
+            continue;
+        }
+        if !f0.colors.is_empty() || !f1.colors.is_empty() {
+            continue;
+        }
+        if f0.mat_id != f1.mat_id
+            || f0.op_id != f1.op_id
+            || f0.lineage != f1.lineage
+            || f0.surface != f1.surface
+            || f0.tags != f1.tags
+        {
+            continue;
+        }
+        let t0 = [f0.verts[0], f0.verts[1], f0.verts[2]];
+        let t1 = [f1.verts[0], f1.verts[1], f1.verts[2]];
+        let n0 = (out.verts[t0[1]] - out.verts[t0[0]]).cross(out.verts[t0[2]] - out.verts[t0[0]]);
+        let n1 = (out.verts[t1[1]] - out.verts[t1[0]]).cross(out.verts[t1[2]] - out.verts[t1[0]]);
+        let l0 = n0.len();
+        let l1 = n1.len();
+        if l0 <= 1e-12 || l1 <= 1e-12 {
+            continue;
+        }
+        // Reject nonplanar quads so their triangulation diagonal is preserved.
+        if (n0 / l0).dot(n1 / l1) < 1.0 - 1e-6 {
+            continue;
+        }
+        let Some((qv, _)) =
+            crate::import::merge_glb_quad_tris(&out.verts, None, t0, [0, 1, 2], t1, [0, 1, 2])
+        else {
+            continue;
+        };
+        let src_pts = [
+            base.verts[src_face.verts[0]],
+            base.verts[src_face.verts[1]],
+            base.verts[src_face.verts[2]],
+            base.verts[src_face.verts[3]],
+        ];
+        // Match exact oriented boundary rotation against the base face.
+        let mut matched_rot = None;
+        for rot in 0..4 {
+            let ok = (0..4).all(|k| (out.verts[qv[(k + rot) % 4]] - src_pts[k]).len() <= pos_tol);
+            if ok {
+                matched_rot = Some(rot);
+                break;
+            }
+        }
+        let Some(rot) = matched_rot else {
+            continue;
+        };
+        let oriented = [
+            qv[rot],
+            qv[(rot + 1) % 4],
+            qv[(rot + 2) % 4],
+            qv[(rot + 3) % 4],
+        ];
+        out.faces[fi0].verts = SmallVec::from_slice(&oriented);
+        restored_flags[fi0] = true;
+        removed[fi1] = true;
+    }
+
+    if removed.iter().any(|&r| r) {
+        let mut keep_idx = 0usize;
+        out.faces.retain(|_| {
+            let keep = !removed[keep_idx];
+            keep_idx += 1;
+            keep
+        });
+        let mut s_idx = 0usize;
+        sources.retain(|_| {
+            let keep = !removed[s_idx];
+            s_idx += 1;
+            keep
+        });
+        let mut r_idx = 0usize;
+        restored_flags.retain(|_| {
+            let keep = !removed[r_idx];
+            r_idx += 1;
+            keep
+        });
+    }
+    restored_flags
 }
 
 /// Like [`boolean_op`], taking optional pre-verified certificates on immutable `a` and returning

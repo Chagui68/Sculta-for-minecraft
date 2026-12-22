@@ -196,6 +196,21 @@ pub fn add_glb_provenance_with_decals(
 /// (see [`ExportSettings`]) and the node is translated to `pivot + translation`, so world placement
 /// is unchanged. Every node keeps its own mesh.
 pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, false)
+}
+
+/// Like [`write_glb_nodes`], but keeps separate polygon corners when packing primitives so
+/// distinct faces never share vertex indices even when positions, normals, UVs, and quantized
+/// colors coincide. Triangles from the same polygon still reuse corners.
+pub fn write_glb_nodes_by_corner(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, true)
+}
+
+fn write_glb_nodes_with_mode(
+    nodes: &[GlbNode],
+    opts: &GlbOptions,
+    by_corner: bool,
+) -> Result<Vec<u8>, String> {
     let prepared: Vec<(Arc<PolyMesh>, Vec3)> = nodes
         .iter()
         .map(|n| match prepare_mesh(n.mesh, &opts.settings) {
@@ -221,6 +236,7 @@ pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, 
         yup: opts.yup,
         deduplicate: false,
         preserve_node_names: true,
+        by_corner,
         ..Default::default()
     };
     let glb = write_scene_glb_bytes_with_options(&wrapped, opts.unit, scene_opts)?;

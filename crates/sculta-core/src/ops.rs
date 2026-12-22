@@ -3,6 +3,11 @@
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
 use crate::analytic::{AnalyticSurface, SurfaceRef};
+pub use crate::bevel_pro::{
+    bevel_edge_pairs_clamped, bevel_edge_pairs_profiled, bevel_vertices, bevel_vertices_profile,
+    BevelAmounts, BevelMeasure, BevelUvCorner, JunctionSample, StripLayerMask, StripSample,
+    VertexBevelPatch, VertexBevelResult, VertexCapCharts,
+};
 use crate::boolean::{
     boolean_op, check_self_intersections, BoolOp, CollapseIndex, OverlapCheck, SELF_INTERSECTION_BUDGET,
 };

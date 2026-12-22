@@ -835,7 +835,7 @@ fn parse_glb_sculta_surfaces(
         .collect()
 }
 
-fn merge_glb_quad_tris(
+pub(crate) fn merge_glb_quad_tris(
     verts: &[Vec3],
     local_uvs: Option<&[[f32; 2]]>,
     t0: [usize; 3],
@@ -1117,6 +1117,25 @@ pub fn read_glb_parts(
         .into_iter()
         .map(|(name, _, mesh)| (name, mesh))
         .collect())
+}
+
+/// Like [`read_glb_parts`], but skips quad reconstruction so emitted triangle boundaries
+/// from the GLB primitives are preserved.
+pub fn read_glb_triangle_parts(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+) -> Result<Vec<(String, PolyMesh)>, String> {
+    Ok(read_glb_geometry_with_quads(
+        bytes,
+        yup_override,
+        true,
+        None,
+        &mut GlbImportWarnings::default(),
+        false,
+    )?
+    .into_iter()
+    .map(|(name, _, mesh)| (name, mesh))
+    .collect())
 }
 
 /// Like [`read_glb_parts`], plus each part's group path: the names of its ancestor nodes joined
@@ -1492,6 +1511,7 @@ struct GltfSources<'a> {
     buffers: &'a [&'a [u8]],
     base_dir: Option<&'a Path>,
     image_budget: usize,
+    restore_quads: bool,
 }
 
 pub(crate) fn read_glb_geometry(
@@ -1500,6 +1520,17 @@ pub(crate) fn read_glb_geometry(
     separate_parts: bool,
     frames: Option<&mut GroupFrames>,
     warnings: &mut GlbImportWarnings,
+) -> Result<Vec<(String, String, PolyMesh)>, String> {
+    read_glb_geometry_with_quads(bytes, yup_override, separate_parts, frames, warnings, true)
+}
+
+fn read_glb_geometry_with_quads(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+    separate_parts: bool,
+    frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
+    restore_quads: bool,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -1549,6 +1580,7 @@ pub(crate) fn read_glb_geometry(
         buffers: &buffers,
         base_dir: None,
         image_budget: bin.len(),
+        restore_quads,
     };
     read_gltf_document(
         &gltf,
@@ -1594,6 +1626,7 @@ pub(crate) fn read_gltf_geometry(
         buffers: &refs,
         base_dir,
         image_budget: total_bufs.max(bytes.len()).min(MAX_IMPORT_BYTES),
+        restore_quads: true,
     };
     read_gltf_document(
         &gltf,
@@ -2372,7 +2405,7 @@ fn read_gltf_document(
             }
 
             let mut quad_partner: Vec<usize> = Vec::new();
-            if mode == 4 {
+            if sources.restore_quads && mode == 4 {
                 if let Some(qruns) = prim_extras
                     .and_then(|e| e.get("quad_tris"))
                     .and_then(Value::as_array)

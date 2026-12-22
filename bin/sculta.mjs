@@ -396,6 +396,7 @@ async function main() {
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
   let session;
+  let obs;
   try {
     const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
     session = engine.createSession();
@@ -412,7 +413,7 @@ async function main() {
     if (smoothDeg !== null) exportDefaults.push(smoothDeg > 0 ? `smooth(${Math.min(smoothDeg, 180)})` : "flat()");
     if (exportDefaults.length > 0) session.eval(exportDefaults.join("\n") + "\n", { dialect: "pipe", strict });
     await preloadLocalAssets(session, src);
-    const obs = session.eval(src, { dialect, strict });
+    obs = session.eval(src, { dialect, strict });
 
     // Ask the engine for its format-specific diagnostic before opening any file.
     // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
@@ -503,9 +504,12 @@ async function main() {
   } catch (err) {
     if (err instanceof UsageError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
+    const warnings = Array.isArray(obs?.warnings) ? obs.warnings : [];
     if (asJson) {
-      process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
+      const payload = warnings.length > 0 ? { ok: false, error: msg, warnings } : { ok: false, error: msg };
+      process.stdout.write(JSON.stringify(payload) + "\n");
     } else {
+      for (const warning of warnings) process.stderr.write(`WARN: ${warning}\n`);
       process.stderr.write(`ERR: ${msg}\n`);
     }
     process.exitCode = session && strict && msg.includes("invariant violation on '") ? 3 : 1;
