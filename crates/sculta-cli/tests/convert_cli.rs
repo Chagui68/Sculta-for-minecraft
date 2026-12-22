@@ -283,3 +283,70 @@ fn convert_positional_multi_output_units_axes_and_inspect() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn convert_minecraft_flags_and_round_trip() {
+    let dir = temp_dir("minecraft");
+    let script = dir.join("tower.sculta");
+    std::fs::write(&script, "tower = box(3, 2, 6, z0=0)\n").expect("write script");
+    let run = |args: &[&str]| {
+        Command::new(sculta_bin())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("run sculta")
+    };
+
+    let built = run(&[
+        "convert",
+        "tower.sculta",
+        "tower.schem",
+        "--blocks",
+        "6",
+        "--mc-version",
+        "1.21.11",
+    ]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let model = run(&[
+        "convert",
+        "tower.sculta",
+        "-o",
+        "tower.json,tower_entity.geo.json,tower.bbmodel",
+        "--texture",
+        "mymod:block/tower",
+    ]);
+    assert!(
+        model.status.success(),
+        "{}",
+        String::from_utf8_lossy(&model.stderr)
+    );
+    let json = std::fs::read_to_string(dir.join("tower.json")).expect("java model");
+    assert!(json.contains("mymod:block/tower"), "{json}");
+    assert!(dir.join("tower.png").exists());
+
+    for file in [
+        "tower.schem",
+        "tower.json",
+        "tower_entity.geo.json",
+        "tower.bbmodel",
+    ] {
+        let seen = run(&["inspect", file]);
+        assert!(
+            seen.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&seen.stderr)
+        );
+        let text = String::from_utf8_lossy(&seen.stdout).to_string();
+        assert!(text.contains("size=[3.00,2.00,6.00]"), "{file}: {text}");
+    }
+
+    for bad in [["--blocks", "0"], ["--mc-version", "banana"]] {
+        let out = run(&["convert", "tower.sculta", "bad.schem", bad[0], bad[1]]);
+        assert!(!out.status.success(), "{bad:?} was accepted");
+        assert!(!dir.join("bad.schem").exists());
+    }
+}
