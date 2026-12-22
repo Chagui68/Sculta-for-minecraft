@@ -42,7 +42,7 @@ shade = box(6*p, 6*p, 5*p, z0=10*p) | color(1.0, 0.85, 0.45)
 
 Rules, options, versions and limits are in the **[Minecraft reference](docs/reference/minecraft.md)**. In short: animations, chest contents, entities and biomes are not exported, and GeckoLib only draws cubes.
 
-> **About this fork.** Changed since December 2026: the six formats above, the options `--blocks`, `--cubes`, `--mc-version` and `--texture`, and a WASM build that includes them. The rest is Sculta by [wrong-nebula](https://github.com/wrong-nebula/sculta), under the same GPL-3.0-or-later licence. The npm package `sculta-3d` is the original and does **not** have the Minecraft formats: build this repository instead. Problems with Minecraft files belong in this fork, not upstream.
+> **About this fork.** Changed since December 2026: the six formats above, the options `--blocks`, `--cubes`, `--mc-version` and `--texture`, and a WASM build that includes them. The rest is Sculta by [wrong-nebula](https://github.com/wrong-nebula/sculta), under the same GPL-3.0-or-later licence. The npm package `sculta-3d` and the prebuilt binaries are the original and do **not** have the Minecraft formats: build this repository instead. Please do not report problems with Minecraft files upstream.
 
 Everything below is the original README, updated where the formats changed.
 
@@ -245,6 +245,8 @@ and removes view names and quad dividers. Both options work independently
 on a single part or the full scene (`scene: true`).
 
 ### Native Binaries (Linux, macOS, Windows)
+
+These install the original Sculta, without the Minecraft formats.
 
 Starting with v0.4.7, the installers verify the archive’s SHA-256 checksum and install `sculta` and `sculta-mcp` without Rust or Node.
 
