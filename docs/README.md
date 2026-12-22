@@ -46,6 +46,7 @@ flowchart LR
 | Model in millimeters/inches or clean up existing meshes | [How to work with units and process existing meshes](how-to/units-and-mesh-processing.md) |
 | Look up CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (sculta and sculta)](reference/cli.md) |
 | Look up `Sculta-Pipe`, `Sculta-DSL`, spec topics, and formats | [Reference: Language, units, and formats](reference/language-and-formats.md) |
+| Make Minecraft schematics, block models, GeckoLib and Blockbench | [Reference: Minecraft formats](reference/minecraft.md) |
 | Look up MCP tool schemas, JS/TS/Edge API, and HTTP endpoints | [Reference: MCP, JS/TS, and HTTP APIs](reference/apis.md) |
 | Understand why Sculta uses polyhedral invariants and strict budgets | [Explanation: Why Sculta exists](explanation/why-sculta.md) |
 | Understand the 6-crate workspace and transactional kernel | [Explanation: Architecture](explanation/architecture.md) |

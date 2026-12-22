@@ -13,8 +13,8 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
-| `inspect` | Yes | No | Inspect invariants and features of a mesh or 2D profile file (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.dxf`, `.svg`). |
-| `convert` | Yes | No | Convert 3D/2D files and `.sculta` scripts across 20 formats with unit scaling, axis conversion, 2D↔3D extrude/section, voxelization, ASCII/binary encoding, pivot/smoothing, and multi-part preservation (use `sculta-cad convert` when input is `.step`/`.stp`). |
+| `inspect` | Yes | No | Inspect invariants and features of a mesh or 2D profile file (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf`, `.svg`). |
+| `convert` | Yes | No | Convert 3D/2D files and `.sculta` scripts across 26 formats with unit scaling, axis conversion, 2D↔3D extrude/section, voxelization, ASCII/binary encoding, pivot/smoothing, and multi-part preservation (use `sculta-cad convert` when input is `.step`/`.stp`). |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.7`). |
@@ -37,7 +37,7 @@ Run `sculta spec` for the language reference.
 | `--pivot <origin\|center\|base>` | `origin` | Yes | Yes | Default glTF node origin for every part (`.glb`/`.blend`): geometry is written relative to the pivot and the node is translated to it, so world placement is unchanged. `base` is the bottom centre engines expect. A script `pivot(...)` statement or `part \| pivot(...)` overrides it. Part pivots disable mesh deduplication. [Group origins](language-and-formats.md#group-origins-in-scene-glbs) are independent. |
 | `--smooth <deg>` | `35` | Yes | Yes | Auto-smooth angle for parts that never call `smooth()` / `flat()` (`0` = flat). A script `smooth(...)` / `flat()` statement overrides it. |
 | `--scene` | Disabled | Yes | Yes | Export/render/draw ALL named parts together (`.glb`/`.blend` nodes, multi-object `.obj`/`.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg`). Without `--scene`, only the last-modified part exports (a stderr `NOTE:` warns when `parts > 1`). |
-| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). |
+| `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, the [Minecraft formats](minecraft.md), `.blend` via Blender bridge). |
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
 | `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
@@ -67,9 +67,9 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 ### `convert`
 
-Convert 3D/2D assets and `.sculta` scripts across 20 formats:
-- **Import (`sculta convert`):** `.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.dxf` (2D extrude), `.svg` (2D extrude), `.sculta` (script), and `.blend` (via local Blender bridge). For `.step`/`.stp` inputs, use `sculta-cad convert`.
-- **Export:** `.glb`, `.gltf`, `.obj`, `.stl` (binary or `--ascii`), `.3mf`, `.ply` (binary LE or `--ascii`), `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.dxf` (3D `3DFACE` or 2D `--section`), `.step`/`.stp`, `.svg` (3-view blueprint or 2D `--section`), `.png`, and `.blend`/`.fbx` (via local Blender bridge).
+Convert 3D/2D assets and `.sculta` scripts across 26 formats:
+- **Import (`sculta convert`):** `.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf` (2D extrude), `.svg` (2D extrude), `.sculta` (script), and `.blend` (via local Blender bridge). For `.step`/`.stp` inputs, use `sculta-cad convert`.
+- **Export:** `.glb`, `.gltf`, `.obj`, `.stl` (binary or `--ascii`), `.3mf`, `.ply` (binary LE or `--ascii`), `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf` (3D `3DFACE` or 2D `--section`), `.step`/`.stp`, `.svg` (3-view blueprint or 2D `--section`), `.png`, and `.blend`/`.fbx` (via local Blender bridge).
 
 - Positional: `sculta convert [OPTIONS] <input> <output>`
 - Multi-output single pass: `sculta convert [OPTIONS] <input> -o a.glb,b.usdz,c.step,preview.png`
@@ -84,6 +84,10 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
   - `--extrude <depth>`: extrusion height along Z when importing 2D `.dxf` or `.svg` profiles (default `1.0`, automatic hole nesting).
   - `--section <z>`: slice 3D mesh at elevation `z` and write 2D cross-section cut paths to `.dxf` (`LWPOLYLINE`) or `.svg`.
   - `--voxel-res <4..=128>`: longest-axis voxel resolution when exporting `.vox` (default `32`).
+  - `--blocks <1..=512>`: longest side in blocks for Minecraft structures, or in cubes for shapes rebuilt from cubes (default: one block per metre, one cube per pixel).
+  - `--cubes`: build every shape of a Minecraft model from cubes, for GeckoLib.
+  - `--mc-version <version>`: Minecraft release (`1.20.1`, the default) or data version (`3465`) to write for.
+  - `--texture <id>`: texture id written in a Java model, such as `mymod:block/lamp`.
   - `--pivot <origin|center|base>` and `--smooth <deg>`: glTF/GLB/Blend/FBX node pivot and auto-smooth angle (`0` = flat).
   - `--size <px>` and `--view <quad|front|back|right|left|top|iso>`: preview options when writing `.png`.
   - `--json`: emit a machine-readable JSON conversion report to stdout.

@@ -29,7 +29,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 - `eval` — Run transactional `Sculta-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
 - `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
-- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
+- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), `.blend` (via local Blender bridge), or a Minecraft file (`.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
 
 ### Option B — CLI (single-shot Unix pipes)
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
@@ -38,12 +38,14 @@ sculta spec                                       # Print ~485-token core langua
 sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                  # Deterministic Layer A lint + contact graph
-sculta convert in.fbx -o out.glb,out.usdz,out.step # Universal 20-format converter (units, Y/Z-up, --extrude, --section, --voxel-res, --ascii)
+sculta convert in.fbx -o out.glb,out.usdz,out.step # Universal 26-format converter (units, Y/Z-up, --extrude, --section, --voxel-res, --ascii)
+sculta convert house.sculta house.schem --mc-version 1.20.1 # Minecraft: 1 m = 1 block, 1/16 m = 1 pixel; see docs/reference/minecraft.md
+sculta convert mob.sculta mob.geo.json --cubes     # GeckoLib; also lamp.json --texture mymod:block/lamp, mob.bbmodel
 sculta-cad convert part.step -o part.glb,cut.dxf --section 0 # STEP AP214 → any format or 2D cut path
 
 # Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
 # (Omitting --scene exports ONLY the last-modified part.)
-# --out: .glb, .blend, .obj, .3mf, .stl, or .step
+# --out: .glb, .blend, .obj, .3mf, .stl, .step, .schem, .litematic, .nbt, .json, .geo.json, or .bbmodel
 # --render: --view quad|front|back|right|left|top|iso
 sculta eval --strict --critique --scene \
   --out scene.glb \

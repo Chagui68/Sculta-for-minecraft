@@ -1,3 +1,53 @@
+# Sculta for Minecraft
+
+**A fork of [Sculta](https://github.com/wrong-nebula/sculta) that reads and writes Minecraft models and structures.** Describe a shape in a few lines of text, or bring a `.glb`, `.obj` or `.vox`, and get a schematic, a block model, a GeckoLib model or a Blockbench project.
+
+<p align="center">
+  <img src="assets/minecraft_examples.png" alt="A house and a lamp made with the two example scripts" width="80%" />
+</p>
+
+| You want | Write | Opens in |
+|---|---|---|
+| A build | `.schem`, `.litematic`, `.nbt` | WorldEdit, Litematica, structure blocks and `/place template` |
+| A block or an item | `.json` + `.png` | Java Edition resource packs and mods |
+| A creature or a machine | `.geo.json` + `.png` | Bedrock Edition, GeckoLib (`--cubes`) |
+| Something to edit or animate | `.bbmodel` | Blockbench |
+
+All six can also be imported, so `sculta convert` goes from any of them to `.glb`, `.obj`, `.stl` or the others.
+
+```bash
+git clone https://github.com/Chagui68/Sculta-for-minecraft.git
+cd Sculta-for-minecraft
+cargo build --release
+
+# 1 metre is 1 block. Colours become the nearest vanilla block.
+./target/release/sculta convert examples/minecraft/house.sculta house.schem --mc-version 1.20.1
+
+# Any 3D model as a statue 64 blocks tall
+./target/release/sculta convert statue.glb statue.litematic --blocks 64
+
+# A block model with its texture, then the same lamp for Blockbench
+./target/release/sculta convert examples/minecraft/lamp.sculta lamp.json --texture mymod:block/lamp
+./target/release/sculta convert examples/minecraft/lamp.sculta lamp.bbmodel
+```
+
+```python
+# examples/minecraft/lamp.sculta: 1/16 m is one texture pixel
+p = 1/16
+base = box(8*p, 8*p, 2*p, z0=0) | color(0.25, 0.25, 0.28)
+pole = box(2*p, 2*p, 8*p, z0=2*p) | color(0.45, 0.45, 0.5)
+arm = box(6*p, 1*p, 1*p, at=(2*p, 0, 11*p)) | rot(0, 22.5, 0) | color(0.45, 0.45, 0.5)
+shade = box(6*p, 6*p, 5*p, z0=10*p) | color(1.0, 0.85, 0.45)
+```
+
+Rules, options, versions and limits are in the **[Minecraft reference](docs/reference/minecraft.md)**. In short: animations, chest contents, entities and biomes are not exported, and GeckoLib only draws cubes.
+
+> **About this fork.** Changed since December 2026: the six formats above, the options `--blocks`, `--cubes`, `--mc-version` and `--texture`, and a WASM build that includes them. The rest is Sculta by [wrong-nebula](https://github.com/wrong-nebula/sculta), under the same GPL-3.0-or-later licence. The npm package `sculta-3d` is the original and does **not** have the Minecraft formats: build this repository instead. Problems with Minecraft files belong in this fork, not upstream.
+
+Everything below is the original README, updated where the formats changed.
+
+---
+
 # Sculta
 
 **A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM, and MCP server.**
@@ -25,7 +75,7 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 - **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Spatial Constraints, Feature Queries & Deterministic Craftsmanship Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), BVH-accelerated 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `sculta inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `sculta lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`sculta draw`).
-- **Universal 3D & 2D↔3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import and conversion across **20 formats**: `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl` (binary & ASCII), `.3mf` (OPC ZIP with Store & DEFLATE, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`), `.usda` (OpenUSD ASCII with Xform hierarchy & `metersPerUnit`), `.usdz` (Apple AR / Quick Look 64-byte-aligned uncompressed ZIP), `.dae` (Collada 1.4/1.5), `.amf` (plain XML & ZIP), `.x3d`, `.wrl` (VRML 2.0/97), `.fbx` (pure-Rust Binary v7100–v7700+ & ASCII importer; optional Blender bridge for `.fbx` export & `.blend` import), `.vox` (MagicaVoxel v150 import & voxelizer export via `--voxel-res`), `.dxf` & `.svg` (2D profile → watertight 3D extrusion with hole nesting via `--extrude`, 3D → 2D cross-section cut paths via `--section`, plus 3D `.dxf` `3DFACE` and orthographic `.svg` blueprints), `.sculta` scripts as converter inputs, `.step`/`.stp` (analytic B-Rep AP214 export in core + STEP import/convert via `sculta-cad convert`), `.png` studio previews, and `.blend` via local Blender bridge (see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Includes automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), `--ascii` STL/PLY output, pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and unit-bearing formats carry it automatically (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
+- **Universal 3D & 2D↔3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import and conversion across **26 formats**: the six Minecraft ones (`.schem`, `.litematic`, `.nbt`, `.json` (Java model), `.geo.json` (Bedrock, GeckoLib), `.bbmodel` (Blockbench)), `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl` (binary & ASCII), `.3mf` (OPC ZIP with Store & DEFLATE, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`), `.usda` (OpenUSD ASCII with Xform hierarchy & `metersPerUnit`), `.usdz` (Apple AR / Quick Look 64-byte-aligned uncompressed ZIP), `.dae` (Collada 1.4/1.5), `.amf` (plain XML & ZIP), `.x3d`, `.wrl` (VRML 2.0/97), `.fbx` (pure-Rust Binary v7100–v7700+ & ASCII importer; optional Blender bridge for `.fbx` export & `.blend` import), `.vox` (MagicaVoxel v150 import & voxelizer export via `--voxel-res`), `.dxf` & `.svg` (2D profile → watertight 3D extrusion with hole nesting via `--extrude`, 3D → 2D cross-section cut paths via `--section`, plus 3D `.dxf` `3DFACE` and orthographic `.svg` blueprints), `.sculta` scripts as converter inputs, `.step`/`.stp` (analytic B-Rep AP214 export in core + STEP import/convert via `sculta-cad convert`), `.png` studio previews, and `.blend` via local Blender bridge (see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Includes automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), `--ascii` STL/PLY output, pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and unit-bearing formats carry it automatically (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
 - **Optional Headless Server (`sculta-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p sculta-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `sculta` CLI, `sculta-mcp`, or `sculta` npm/WASM bundle.
 
 ---
@@ -33,6 +83,8 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 ## Quickstart
 
 ### Option 1 — Zero-Install via npm (Cross-Platform WASM)
+
+This is the original package, without the Minecraft formats. For those, use option 2.
 
 ```bash
 npx -y sculta-3d eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
@@ -47,8 +99,8 @@ EOF
 ### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
 
 ```bash
-git clone https://github.com/wrong-nebula/sculta.git
-cd sculta
+git clone https://github.com/Chagui68/Sculta-for-minecraft.git
+cd Sculta-for-minecraft
 cargo build --release
 ./target/release/sculta eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
@@ -105,8 +157,8 @@ Or invoke directly from any shell-capable agent:
 ```bash
 sculta spec                                                # ~485-token language reference
 sculta eval --strict --critique --out out.glb script.sculta # transactional eval + 0-tok clean critique
-sculta inspect part.usdz                                   # invariants + compiled CAD facts (17 mesh/2D formats)
-sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png # universal 20-format converter (units, Y/Z-up, 2D↔3D, voxel)
+sculta inspect part.usdz                                   # invariants + compiled CAD facts (23 mesh/2D formats)
+sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png # universal 26-format converter (units, Y/Z-up, 2D↔3D, voxel)
 sculta convert logo.svg --extrude 5 -o sign.3mf            # 2D SVG/DXF → watertight 3D extrusion (with holes)
 sculta-cad convert part.step -o part.glb,part.usdz,cut.dxf --section 0 # STEP AP214 → any format or 2D cut path
 sculta lint --json script.sculta                            # Layer A geometric lint + contact graph
@@ -135,13 +187,14 @@ observation from `session.eval(code, { strict: false })` before calling
 
 ## Universal 3D & 2D↔3D Converter (`sculta convert` & `sculta-cad convert`)
 
-Sculta doubles as a **pure-Rust, zero-new-dependency universal 3D & 2D↔3D converter** across **20 formats** with automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), multi-part scene & group preservation (`--merge` to combine), ASCII/binary selection (`--ascii`/`--binary`), single-pass multi-output (`-o a,b,c`), and automatic parent-directory creation.
+Sculta doubles as a **pure-Rust, zero-new-dependency universal 3D & 2D↔3D converter** across **26 formats** with automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), multi-part scene & group preservation (`--merge` to combine), ASCII/binary selection (`--ascii`/`--binary`), single-pass multi-output (`-o a,b,c`), and automatic parent-directory creation.
 
 | Category | Formats | Notes |
 |---|---|---|
 | **Web, Engines & Apple AR** | `.glb`, `.gltf`, `.usda`, `.usdz`, `.x3d`, `.wrl` | PBR materials, node/Xform hierarchies, 64-byte-aligned uncompressed Apple USDZ |
 | **3D Printing & Meshes** | `.3mf`, `.stl`, `.obj`, `.ply`, `.off`, `.amf` | Multi-object OPC ZIP `.3mf`, binary/ASCII `.stl` & `.ply`, plain/ZIP `.amf` |
 | **DCC & Voxels** | `.fbx`, `.dae`, `.vox`, `.blend` | Pure-Rust Binary (v7100–7700+, zlib, `PreRotation`, materials) & ASCII `.fbx` import; Collada 1.4/1.5; full-color MagicaVoxel `.vox` (`--voxel-res 4..=128`); optional local Blender bridge (`BLENDER_BIN`) for `.blend` ↔ `.fbx` |
+| **Minecraft** | `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel` | Structures with block states, Java block/item models, Bedrock/GeckoLib geometry and Blockbench projects, in and out; see the [Minecraft reference](docs/reference/minecraft.md) |
 | **CAD, 2D Vector & Previews** | `.step`/`.stp`, `.dxf`, `.svg`, `.png`, `.sculta` | Analytic B-Rep `.step` export + `sculta-cad convert` STEP import; 2D `.dxf` (with bulge arcs) & `.svg` (with `A`/`S`/`T` & `<g transform>`) → watertight 3D extrusion (`--extrude`); 3D → 2D cross-sections (`--section <z>`); 3D `.dxf` `3DFACE`, `.svg` blueprints & `.png` studio renders |
 
 ```bash
@@ -279,6 +332,7 @@ Start from the [**Documentation Hub (`docs/README.md`)**](docs/README.md) or jum
 | Author in `mm`/`in` or heal & decimate existing meshes | [How to work with units and process existing meshes](docs/how-to/units-and-mesh-processing.md) |
 | CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (`sculta` and `sculta`)](docs/reference/cli.md) |
 | `Sculta-Pipe`, `Sculta-DSL`, units, and format matrix | [Reference: Language, units, and formats](docs/reference/language-and-formats.md) |
+| Minecraft schematics, block models, GeckoLib and Blockbench | [Reference: Minecraft formats](docs/reference/minecraft.md) |
 | MCP schemas, JS/TS/Edge API, and HTTP endpoints & limits | [Reference: MCP, JS/TS/Edge, and HTTP APIs](docs/reference/apis.md) |
 | Design rationale, 6-crate workspace, and transactional kernel | [Why Sculta exists](docs/explanation/why-sculta.md) · [Architecture](docs/explanation/architecture.md) |
 
