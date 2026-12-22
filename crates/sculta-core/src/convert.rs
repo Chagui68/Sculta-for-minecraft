@@ -453,6 +453,8 @@ pub struct ConvertOptions {
     pub to_up: UpAxis,
     /// Whether to preserve separate named parts or merge them into one mesh.
     pub parts: PartMode,
+    /// Whether to run topology-preserving mesh healing (`repair_mesh`) on imported parts before exporting.
+    pub repair: bool,
     /// Output encoding for `.stl` and `.ply` (`Binary` by default, or `Ascii`).
     pub encoding: Encoding,
     /// Extrusion thickness along Z when importing 2D `.dxf` or `.svg` profiles (default `1.0`).
@@ -479,6 +481,7 @@ impl Default for ConvertOptions {
             from_up: UpAxis::Auto,
             to_up: UpAxis::Auto,
             parts: PartMode::Preserve,
+            repair: false,
             encoding: Encoding::Auto,
             extrude_depth: 1.0,
             section_z: None,
@@ -616,6 +619,17 @@ impl LoadedConversion {
             }
             parts = vec![(first_name, String::new(), merged)];
         }
+        let mut warnings = Vec::new();
+        if opts.repair {
+            let ropts = crate::repair::RepairOptions::default();
+            for (name, _, m) in &mut parts {
+                let (repaired, rep) = crate::repair::repair_mesh(m, &ropts);
+                *m = repaired;
+                if !rep.watertight_after {
+                    warnings.push(rep.summary(name));
+                }
+            }
+        }
 
         let mut out_scene = Scene::new();
         out_scene.strict_manifold = false;
@@ -668,7 +682,7 @@ impl LoadedConversion {
                 UpAxis::YUp => "y".into(),
                 UpAxis::Auto | UpAxis::ZUp => "z".into(),
             },
-            warnings: Vec::new(),
+            warnings,
             blocks: None,
         })
     }
@@ -1019,6 +1033,16 @@ fn load_scene_internal(
         let sv = Vec3::new(scale, scale, scale);
         for (_, _, m) in &mut parts {
             m.scale(sv);
+        }
+    }
+    if opts.repair {
+        let ropts = crate::repair::RepairOptions::default();
+        for (name, _, m) in &mut parts {
+            let (repaired, rep) = crate::repair::repair_mesh(m, &ropts);
+            *m = repaired;
+            if !rep.watertight_after {
+                warnings.push(rep.summary(name));
+            }
         }
     }
 

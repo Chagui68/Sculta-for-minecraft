@@ -33,6 +33,9 @@ struct WorkTri {
     v: [usize; 3],
     surf: Option<SurfaceRef>,
     mat_id: u16,
+    /// Non-zero for zero-depth imprinted/split planar regions so coplanar split faces stay
+    /// distinct `ADVANCED_FACE`s in STEP instead of merging back across imprinted curves (#793).
+    split_id: u32,
 }
 
 /// Connected component of triangles sharing one canonical analytic surface (or one untagged facet).
@@ -473,10 +476,17 @@ pub(crate) fn append_analytic_step_solid(
             if validated.is_some() {
                 any_valid_analytic = true;
             }
+            let f = &mesh.faces[fi];
+            let split_id = if f.has_tag("imprint") || f.has_tag("imprint_split") {
+                f.surface.map_or(0, |sr| sr.id + 1)
+            } else {
+                0
+            };
             tris.push(WorkTri {
                 v: [a, b, c],
                 surf: validated,
-                mat_id: mesh.faces[fi].mat_id,
+                mat_id: f.mat_id,
+                split_id,
             });
         }
     }
@@ -513,6 +523,7 @@ pub(crate) fn append_analytic_step_solid(
         }
         let reg_id = regions.len();
         let surf = tris[start].surf;
+        let split_id = tris[start].split_id;
         if surf.is_none() {
             tri_region[start] = reg_id;
             regions.push(BRepRegion {
@@ -529,7 +540,10 @@ pub(crate) fn append_analytic_step_solid(
             let tv = tris[ti].v;
             for k in 0..3 {
                 let nbr = half_edge_tri[&(tv[(k + 1) % 3], tv[k])];
-                if tri_region[nbr] == usize::MAX && tris[nbr].surf == surf {
+                if tri_region[nbr] == usize::MAX
+                    && tris[nbr].surf == surf
+                    && tris[nbr].split_id == split_id
+                {
                     tri_region[nbr] = reg_id;
                     queue.push_back(nbr);
                 }
