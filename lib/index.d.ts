@@ -20,7 +20,7 @@ export type WasmSource =
 
 export type ScultaDialect = "pipe" | "sculta-pipe" | "a" | "default" | "compact" | "dsl" | "sculta-dsl" | "b";
 export type ScultaUnit = "m" | "cm" | "mm" | "um" | "in" | "ft";
-export type ScultaExportFormat = "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png" | "schem" | "litematic" | "nbt" | "json" | "geo.json" | "bbmodel";
+export type ScultaExportFormat = "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png" | "schem" | "litematic" | "nbt" | "json" | "geo.json" | "animation.json" | "bbmodel";
 export type ScultaView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso";
 export type ScultaRenderView = ScultaView;
 

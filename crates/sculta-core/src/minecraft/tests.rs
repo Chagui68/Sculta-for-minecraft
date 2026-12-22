@@ -1,9 +1,11 @@
 //! Minecraft formats: what a file holds after a trip through Sculta, and what must not be lost.
 
+use super::model::{floats, turn};
 use super::MinecraftOptions;
+use crate::animation::Motion;
 use crate::convert::{
-    convert_bytes, convert_file, load_scene_from_bytes, load_scene_from_file, ConvertOptions,
-    LoadedConversion,
+    convert_bytes, convert_file, export_loaded_to_file, load_scene_from_bytes,
+    load_scene_from_file, ConvertOptions, LoadedConversion, UpAxis,
 };
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
@@ -486,5 +488,240 @@ fn a_model_that_names_itself_as_parent_ends() {
             "{id}"
         );
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An arm that hangs from a shoulder, and a clip that moves both.
+fn waving() -> Scene {
+    let mut scene = Scene::new();
+    scene.set_part("arm", make_box(0.2, 0.2, 0.8, 1)).unwrap();
+    scene.set_part_group("arm", "body/shoulder").unwrap();
+    let motion = |rotation: &[(f64, [f64; 3])], position: &[(f64, [f64; 3])]| Motion {
+        rotation: rotation.to_vec(),
+        position: position.to_vec(),
+        scale: Vec::new(),
+    };
+    let turns = [
+        (0.0, [10.0, 0.0, 0.0]),
+        (0.5, [0.0, 20.0, 0.0]),
+        (1.0, [0.0, 0.0, 30.0]),
+    ];
+    scene
+        .animate(
+            "wave",
+            "shoulder",
+            motion(&turns, &[(0.0, [0.5, 0.25, 0.125])]),
+        )
+        .unwrap();
+    scene
+        .animate("wave", "arm", motion(&[(0.25, [30.0, 40.0, 50.0])], &[]))
+        .unwrap();
+    scene
+}
+
+fn exported(scene: &Scene, format: Format) -> Value {
+    let out = minecraft::export_scene(scene, format, "a", &MinecraftOptions::default()).unwrap();
+    serde_json::from_slice(&out.bytes).unwrap()
+}
+
+#[test]
+fn animations_use_the_signs_of_the_bedrock_geometry() {
+    let file = exported(&waving(), Format::BedrockAnimation);
+    let clip = &file["animations"]["wave"];
+    assert_eq!(clip["loop"], true);
+    assert_eq!(clip["animation_length"], 1);
+    let shoulder = &clip["bones"]["shoulder"];
+    // The geometry mirrors X and flips the X and Y angles; Sculta's Y is Minecraft's Z.
+    assert_eq!(shoulder["rotation"]["0.0"], json!([10, 0, 0]));
+    assert_eq!(shoulder["rotation"]["0.5"], json!([0, 0, 20]));
+    assert_eq!(shoulder["rotation"]["1.0"], json!([0, -30, 0]));
+    // Half a metre is eight pixels.
+    assert_eq!(shoulder["position"]["0.0"], json!([8, 2, 4]));
+}
+
+#[test]
+fn a_turn_on_every_axis_keeps_its_orientation() {
+    let file = exported(&waving(), Format::BedrockAnimation);
+    let written =
+        floats::<3>(&file["animations"]["wave"]["bones"]["arm"]["rotation"]["0.25"]).unwrap();
+    let ours = |p: Vec3| turn(p, Vec3::ZERO, [30.0, 40.0, 50.0]);
+    let theirs = |p: Vec3| turn(p, Vec3::ZERO, [-written[0], -written[1], written[2]]);
+    for p in [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ] {
+        // Sculta to Minecraft, turned there, and back.
+        let there = Vec3::new(-p.x, p.z, p.y);
+        let moved = theirs(there);
+        let back = Vec3::new(-moved.x, moved.z, moved.y);
+        assert!(
+            (back - ours(p)).len() < 1e-5,
+            "{p:?}: {back:?} instead of {:?}",
+            ours(p)
+        );
+    }
+}
+
+#[test]
+fn angles_do_not_jump_between_keys() {
+    let mut scene = waving();
+    let spin = (0..=12).map(|i| (f64::from(i) / 12.0, [f64::from(i) * 30.0, 5.0, 0.0]));
+    let motion = Motion {
+        rotation: spin.collect(),
+        ..Default::default()
+    };
+    scene.animate("spin", "arm", motion).unwrap();
+    let file = exported(&scene, Format::BedrockAnimation);
+    let keys = file["animations"]["spin"]["bones"]["arm"]["rotation"]
+        .as_object()
+        .unwrap();
+    let mut last: Option<[f64; 3]> = None;
+    let mut sorted: Vec<_> = keys.iter().collect();
+    sorted.sort_by(|a, b| a.0.parse::<f64>().unwrap().total_cmp(&b.0.parse().unwrap()));
+    for (time, value) in sorted {
+        let now = floats::<3>(value).unwrap();
+        if let Some(last) = last {
+            let step = (0..3).map(|k| (now[k] - last[k]).abs()).fold(0.0, f64::max);
+            assert!(step < 45.0, "a jump of {step} degrees at {time}");
+        }
+        last = Some(now);
+    }
+}
+
+#[test]
+fn a_blockbench_project_carries_the_animations_and_gives_them_back() {
+    let scene = waving();
+    let project = exported(&scene, Format::BbModel);
+    let clip = &project["animations"][0];
+    assert_eq!(clip["name"], "wave");
+    assert_eq!(clip["loop"], "loop");
+    // Blockbench finds the bones by the id of their group.
+    let shoulder = &project["outliner"][0]["children"][0];
+    assert_eq!(shoulder["name"], "shoulder");
+    assert_eq!(
+        clip["animators"][shoulder["uuid"].as_str().unwrap()]["name"],
+        "shoulder"
+    );
+
+    let bytes = serde_json::to_vec(&project).unwrap();
+    let loaded = load_scene_from_bytes(&bytes, Format::BbModel, &ConvertOptions::new()).unwrap();
+    let (ours, back) = (
+        &scene.animations()["wave"],
+        &loaded.scene.animations()["wave"],
+    );
+    assert_eq!((back.length, back.looped), (ours.length, ours.looped));
+    for bone in ["shoulder", "arm"] {
+        let (ours, back) = (&ours.bones[bone], &back.bones[bone]);
+        for (a, b) in [
+            (&ours.rotation, &back.rotation),
+            (&ours.position, &back.position),
+        ] {
+            assert_eq!(a.len(), b.len(), "{bone}");
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!(a.0, b.0);
+                assert!(
+                    (0..3).all(|k| (a.1[k] - b.1[k]).abs() < 1e-3),
+                    "{bone}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_on_a_turned_group_moves_the_same_way_once_the_turn_is_baked() {
+    // A group that rests turned 90 degrees about Y and swings 30 degrees about its own X.
+    let project = json!({
+        "meta": { "format_version": "5.0" },
+        "resolution": { "width": 16, "height": 16 },
+        "elements": [{ "type": "cube", "uuid": "c", "from": [0, 0, 0], "to": [1, 2, 3], "faces": { "up": { "uv": [0, 0, 1, 1] } } }],
+        "outliner": [{ "name": "wing", "uuid": "g", "origin": [0, 0, 0], "rotation": [0, 90, 0], "children": ["c"] }],
+        "animations": [{ "name": "flap", "loop": "once", "length": 1, "animators": { "g": { "name": "wing", "type": "bone",
+            "keyframes": [
+                { "channel": "rotation", "time": 0.5, "data_points": [{ "x": "30", "y": 0, "z": "0" }] },
+                { "channel": "rotation", "time": 0.7, "data_points": [{ "x": "math.sin(1)", "y": 0, "z": 0 }] }
+            ] } } }],
+    });
+    let bytes = serde_json::to_vec(&project).unwrap();
+    let loaded = load_scene_from_bytes(&bytes, Format::BbModel, &ConvertOptions::new()).unwrap();
+    let clip = &loaded.scene.animations()["flap"];
+    assert!(!clip.looped);
+    let keys = &clip.bones["wing"].rotation;
+    assert_eq!(keys.len(), 1, "an expression cannot be kept");
+    assert!(
+        loaded.warnings.iter().any(|w| w.contains("expression")),
+        "{:?}",
+        loaded.warnings
+    );
+    let swap = |v: Vec3| Vec3::new(-v.x, v.z, v.y);
+    let p = Vec3::new(3.0, 1.0, 2.0);
+    let expected = turn(p, Vec3::ZERO, [30.0, 90.0, 0.0]);
+    let baked = swap(turn(p, Vec3::ZERO, [0.0, 90.0, 0.0]));
+    let moved = swap(turn(baked, Vec3::ZERO, keys[0].1));
+    assert!(
+        (moved - expected).len() < 1e-6,
+        "{moved:?} instead of {expected:?}"
+    );
+}
+
+#[test]
+fn an_animation_needs_a_bone_and_keys_in_order() {
+    let mut scene = waving();
+    let at = |keys: &[f64]| Motion {
+        rotation: keys.iter().map(|&t| (t, [0.0; 3])).collect(),
+        ..Default::default()
+    };
+    let e = scene
+        .animate("wave", "leg", at(&[0.0]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("leg"), "{e}");
+    for keys in [&[0.5, 0.5][..], &[1.0, 0.0], &[-1.0], &[f64::NAN], &[]] {
+        assert!(scene.animate("wave", "arm", at(keys)).is_err(), "{keys:?}");
+    }
+    let still = Scene::new();
+    let settings = MinecraftOptions::default();
+    assert!(minecraft::export_scene(&still, Format::BedrockAnimation, "a", &settings).is_err());
+}
+
+#[test]
+fn undo_takes_an_animation_back() {
+    let mut scene = waving();
+    scene.checkpoint("before");
+    let motion = Motion {
+        rotation: vec![(0.0, [0.0; 3])],
+        ..Default::default()
+    };
+    scene.animate("extra", "arm", motion).unwrap();
+    assert!(scene.animations().contains_key("extra"));
+    scene.rollback("before").unwrap();
+    assert!(!scene.animations().contains_key("extra"));
+    assert!(scene.animations().contains_key("wave"));
+}
+
+#[test]
+fn animations_are_exported_whole_or_said_to_be_left_out() {
+    let dir = folder("animated");
+    let (scene, path) = (waving(), dir.join("a.animation.json"));
+    // Asking for one part still writes the clips, which belong to the scene.
+    scene
+        .export_minecraft(&path, Format::BedrockAnimation, Some("arm"))
+        .unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("shoulder"));
+
+    let opts = ConvertOptions {
+        to_up: UpAxis::ZUp,
+        ..ConvertOptions::new()
+    };
+    let loaded = LoadedConversion::from_scene(scene, "sculta", &opts).unwrap();
+    let report = export_loaded_to_file(&loaded, &dir.join("a.bbmodel"), None, &opts).unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains("--to-up")),
+        "{:?}",
+        report.warnings
+    );
+    let error = export_loaded_to_file(&loaded, &path, None, &opts).unwrap_err();
+    assert!(error.to_string().contains("--to-up"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

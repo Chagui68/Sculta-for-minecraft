@@ -1,8 +1,9 @@
 import { extname } from "node:path";
 
-/** Lowercase extension without its dot, `geo.json` counting as one. */
+/** Lowercase extension without its dot, `geo.json` and `animation.json` counting as one. */
 export function exportExt(path) {
-  return path.toLowerCase().endsWith(".geo.json") ? "geo.json" : extname(path).slice(1).toLowerCase();
+  const double = /\.(geo\.json|animation\.json)$/i.exec(path);
+  return double ? double[1].toLowerCase() : extname(path).slice(1).toLowerCase();
 }
 
 export const NO_TEXTURE =

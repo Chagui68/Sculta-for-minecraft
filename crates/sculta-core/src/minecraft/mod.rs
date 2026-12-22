@@ -3,6 +3,7 @@
 //! Sculta's front (`-Y`) becomes Minecraft's north (`-Z`), the side entity models look towards.
 //! One metre is one block, which is 16 model pixels.
 
+mod animation;
 mod bbmodel;
 mod blocks;
 mod geo;
@@ -14,12 +15,13 @@ mod structure;
 mod tests;
 mod texture;
 
+use crate::animation::Animation;
 use crate::convert::Format;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::scene::Scene;
 use crate::units::Unit;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
 pub use blocks::{data_version, DEFAULT_DATA_VERSION};
@@ -37,6 +39,7 @@ pub struct Imported {
     pub parts: Parts,
     /// Group paths and the point each one turns around.
     pub pivots: Vec<(String, Vec3)>,
+    pub animations: BTreeMap<String, Animation>,
     pub warnings: Vec<String>,
     /// Every block of a structure, including the buried ones that `parts` does not show.
     pub(crate) blocks: Option<Blocks>,
@@ -102,6 +105,7 @@ pub fn export_scene(
         }
         Format::JavaModel => java::write(scene, &name, opts, &mut warnings)?,
         Format::BedrockGeo => geo::write(scene, &name, opts, &mut warnings)?,
+        Format::BedrockAnimation => (animation::write(scene)?, None),
         Format::BbModel => (bbmodel::write(scene, &name, opts, &mut warnings)?, None),
         other => return Err(format!(".{other} is not a Minecraft format")),
     };
@@ -305,11 +309,13 @@ pub fn find_asset(model: &Path, kind: &str, id: &str, depth: usize) -> Option<Ve
         .find_map(|p| read(&p))
 }
 
-/// File name without its extension, `.geo.json` counting as one.
+/// File name without its extension, `.geo.json` and `.animation.json` counting as one.
 #[must_use]
 pub fn file_stem(path: &Path) -> &str {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-    stem.strip_suffix(".geo").unwrap_or(stem)
+    stem.strip_suffix(".geo")
+        .or_else(|| stem.strip_suffix(".animation"))
+        .unwrap_or(stem)
 }
 
 /// Lowercase identifier made of the characters resource names allow.

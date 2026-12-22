@@ -61,6 +61,9 @@ pub enum Format {
     /// Bedrock geometry, also read by GeckoLib.
     #[serde(rename = "geo.json")]
     BedrockGeo,
+    /// Bedrock animations, also read by GeckoLib. They hold no shape.
+    #[serde(rename = "animation.json")]
+    BedrockAnimation,
     /// Blockbench project.
     BbModel,
     Dxf,
@@ -121,6 +124,7 @@ impl Format {
         "nbt",
         "json",
         "geo.json",
+        "animation.json",
         "bbmodel",
         "dxf",
         "step",
@@ -160,6 +164,7 @@ impl Format {
             "nbt" => Ok(Self::Nbt),
             "json" => Ok(Self::JavaModel),
             "geo.json" => Ok(Self::BedrockGeo),
+            "animation.json" => Ok(Self::BedrockAnimation),
             "bbmodel" => Ok(Self::BbModel),
             "dxf" => Ok(Self::Dxf),
             "step" | "stp" => Ok(Self::Step),
@@ -182,12 +187,15 @@ impl Format {
         Self::from_extension(&Self::path_extension(path))
     }
 
-    /// Lowercase extension of a path without its dot, `geo.json` counting as one.
+    /// Lowercase extension of a path without its dot, `geo.json` and `animation.json` counting as one.
     #[must_use]
     pub fn path_extension(path: &Path) -> String {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.to_ascii_lowercase().ends_with(".geo.json") {
-            return "geo.json".into();
+        let lower = name.to_ascii_lowercase();
+        for double in ["geo.json", "animation.json"] {
+            if lower.strip_suffix(double).is_some_and(|n| n.ends_with('.')) {
+                return double.into();
+            }
         }
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
         ext.to_ascii_lowercase()
@@ -209,6 +217,7 @@ impl Format {
                 | Self::Nbt
                 | Self::JavaModel
                 | Self::BedrockGeo
+                | Self::BedrockAnimation
                 | Self::BbModel
         )
     }
@@ -237,6 +246,7 @@ impl Format {
             Self::Nbt => "nbt",
             Self::JavaModel => "json",
             Self::BedrockGeo => "geo.json",
+            Self::BedrockAnimation => "animation.json",
             Self::BbModel => "bbmodel",
             Self::Dxf => "dxf",
             Self::Step => "step",
@@ -277,7 +287,7 @@ impl Format {
             Self::Blend => true,
             #[cfg(target_arch = "wasm32")]
             Self::Blend => false,
-            Self::Step | Self::Png => false,
+            Self::Step | Self::Png | Self::BedrockAnimation => false,
         }
     }
 
@@ -671,6 +681,11 @@ impl LoadedConversion {
                     .set_group_pivot(path, Pivot::Point((p * scale).to_array()))
                     .map_err(|e| ConvertError::Import(e.to_string()))?;
             }
+            if opts.from_up == UpAxis::YUp && !scene.animations().is_empty() {
+                warnings.push("animations left out: they cannot follow --from-up y".into());
+            } else {
+                warnings.extend(out_scene.copy_animations(scene.animations(), scale));
+            }
         }
 
         Ok(Self {
@@ -766,6 +781,7 @@ fn load_scene_internal(
     let mut detected_source_up: Option<&'static str> = None;
 
     let mut group_pivots: Vec<(String, Vec3)> = Vec::new();
+    let mut animations = Default::default();
     let mut blocks = None;
     let (mut parts, intrinsic_unit): (Vec<(String, String, PolyMesh)>, Option<Unit>) = match format
     {
@@ -912,6 +928,7 @@ fn load_scene_internal(
             warnings.extend(found.warnings);
             if opts.from_up != UpAxis::ZUp {
                 group_pivots = found.pivots;
+                animations = found.animations;
                 blocks = found
                     .blocks
                     .filter(|_| opts.from_unit.is_none_or(|u| u == Unit::Meter));
@@ -1084,6 +1101,7 @@ fn load_scene_internal(
                 .set_group_pivot(&path, Pivot::Point((p * scale).to_array()))
                 .map_err(|e| ConvertError::Import(e.to_string()))?;
         }
+        warnings.extend(scene.copy_animations(&animations, scale));
     }
 
     let source_up = match opts.from_up {
@@ -1348,7 +1366,13 @@ fn export_minecraft(
     opts: &ConvertOptions,
 ) -> Result<minecraft::Exported, ConvertError> {
     let structure = matches!(format, Format::Schem | Format::Litematic | Format::Nbt);
-    let same = structure && opts.minecraft.blocks.is_none() && opts.to_up.resolves_yup(format);
+    let upright = opts.to_up.resolves_yup(format);
+    let same = structure && opts.minecraft.blocks.is_none() && upright;
+    let left_out = !upright && !loaded.scene.animations().is_empty();
+    let why = "animations cannot follow --to-up z: leave the up axis as it is to keep them";
+    if left_out && format == Format::BedrockAnimation {
+        return Err(ConvertError::Export(why.into()));
+    }
     match loaded.blocks.as_ref().filter(|_| same) {
         Some(blocks) => minecraft::export_blocks(blocks, format, &opts.minecraft),
         None => {
@@ -1356,6 +1380,12 @@ fn export_minecraft(
             minecraft::export_scene(&scene, format, name, &opts.minecraft)
         }
     }
+    .map(|mut out| {
+        if left_out {
+            out.warnings.push(why.into());
+        }
+        out
+    })
     .map_err(ConvertError::Export)
 }
 

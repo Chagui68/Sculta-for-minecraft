@@ -1,4 +1,4 @@
-//! Pure-Rust exporters across 20 formats: glTF 2.0 (`.glb`/`.gltf`), Wavefront (`.obj`),
+//! Pure-Rust exporters across 27 formats: glTF 2.0 (`.glb`/`.gltf`), Wavefront (`.obj`),
 //! binary/ASCII `.stl`, `.3mf`, binary/ASCII `.ply`, `.off`, OpenUSD (`.usda`/`.usdz`),
 //! Collada (`.dae`), `.amf`, `.x3d`, VRML 2.0 (`.wrl`), MagicaVoxel (`.vox`), 3D/2D `.dxf`/`.svg`,
 //! analytic B-Rep `.step`/`.stp`, and optional Blender CLI bridge (`.blend`/`.fbx`).
@@ -3886,6 +3886,7 @@ pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
     "nbt",
     "json",
     "geo.json",
+    "animation.json",
     "bbmodel",
     "dxf",
     "step",

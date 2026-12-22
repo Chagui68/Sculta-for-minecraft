@@ -459,7 +459,7 @@ fn frames(axes: [Vec3; 3]) -> Vec<[Vec3; 3]> {
 }
 
 /// Angles whose `Rz * Ry * Rx` has these columns.
-fn euler([x, y, z]: [Vec3; 3]) -> [f64; 3] {
+pub(super) fn euler([x, y, z]: [Vec3; 3]) -> [f64; 3] {
     let sin_y = (-x.z).clamp(-1.0, 1.0);
     let angles = if sin_y.abs() > 1.0 - 1e-9 {
         [(-z.y).atan2(y.y), sin_y.asin(), 0.0]
@@ -512,7 +512,8 @@ fn add_faces(
     out: &mut Vec<SmallVec<[Corner; 4]>>,
 ) {
     let normals = mesh.compute_corner_normals();
-    let sheet = paintable(mesh, faces).map(|(size, color, layout)| atlas.sheet(layout, size, color));
+    let sheet =
+        paintable(mesh, faces).map(|(size, color, layout)| atlas.sheet(layout, size, color));
     for &fi in faces {
         let f = &mesh.faces[fi];
         let source = match (png_of(mesh, fi), sheet) {

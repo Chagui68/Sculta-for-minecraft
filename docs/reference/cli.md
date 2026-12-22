@@ -14,7 +14,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
 | `inspect` | Yes | No | Inspect invariants and features of a mesh or 2D profile file (`.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf`, `.svg`). |
-| `convert` | Yes | No | Convert 3D/2D files and `.sculta` scripts across 26 formats with unit scaling, axis conversion, 2D↔3D extrude/section, voxelization, ASCII/binary encoding, pivot/smoothing, and multi-part preservation (use `sculta-cad convert` when input is `.step`/`.stp`). |
+| `convert` | Yes | No | Convert 3D/2D files and `.sculta` scripts across 27 formats with unit scaling, axis conversion, 2D↔3D extrude/section, voxelization, ASCII/binary encoding, pivot/smoothing, and multi-part preservation (use `sculta-cad convert` when input is `.step`/`.stp`). |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.7`). |
@@ -67,9 +67,9 @@ The default `quad` shows front, right, top and isometric views. When a projected
 
 ### `convert`
 
-Convert 3D/2D assets and `.sculta` scripts across 26 formats:
+Convert 3D/2D assets and `.sculta` scripts across 27 formats:
 - **Import (`sculta convert`):** `.glb`, `.gltf`, `.obj`, `.stl`, `.3mf`, `.ply`, `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.fbx`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf` (2D extrude), `.svg` (2D extrude), `.sculta` (script), and `.blend` (via local Blender bridge). For `.step`/`.stp` inputs, use `sculta-cad convert`.
-- **Export:** `.glb`, `.gltf`, `.obj`, `.stl` (binary or `--ascii`), `.3mf`, `.ply` (binary LE or `--ascii`), `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.bbmodel`, `.dxf` (3D `3DFACE` or 2D `--section`), `.step`/`.stp`, `.svg` (3-view blueprint or 2D `--section`), `.png`, and `.blend`/`.fbx` (via local Blender bridge).
+- **Export:** `.glb`, `.gltf`, `.obj`, `.stl` (binary or `--ascii`), `.3mf`, `.ply` (binary LE or `--ascii`), `.off`, `.usda`, `.usdz`, `.dae`, `.amf`, `.x3d`, `.wrl`, `.vox`, `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.animation.json`, `.bbmodel`, `.dxf` (3D `3DFACE` or 2D `--section`), `.step`/`.stp`, `.svg` (3-view blueprint or 2D `--section`), `.png`, and `.blend`/`.fbx` (via local Blender bridge).
 
 - Positional: `sculta convert [OPTIONS] <input> <output>`
 - Multi-output single pass: `sculta convert [OPTIONS] <input> -o a.glb,b.usdz,c.step,preview.png`

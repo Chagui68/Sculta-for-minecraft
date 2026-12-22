@@ -795,7 +795,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
-        "pivot" | "group" => 2,
+        "pivot" | "group" | "animate" => 2,
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
@@ -952,6 +952,7 @@ const CALL_NAMES: &[&str] = &[
     "del",
     "remove",
     "group",
+    "animate",
     "inst",
     "instance",
     "between",
@@ -1164,6 +1165,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "features" | "facts" => &["part", "p"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
         "group" => &["path", "name", "parts", "children", "pivot"],
+        "animate" => &["clip", "part", "rot", "pos", "scale", "length", "loop"],
         "inst" | "instance" => &[
             "part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent",
             "name",
@@ -3222,6 +3224,44 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?;
                 }
                 return Ok(Val::Num(count as f64));
+            }
+            "animate" => {
+                let text = |i: usize, key: &str| {
+                    let v = pos.get(i).or_else(|| kw.get(key));
+                    v.ok_or(format!(
+                        "{ctx}: missing {key} (e.g. animate(\"walk\", \"leg\", rot=[(0, 30, 0, 0), (1, -30, 0, 0)]))"
+                    ))?
+                    .as_str(&ctx)
+                };
+                let (clip, part) = (text(0, "clip")?, text(1, "part")?);
+                let keys = |key: &str| -> Result<sculta_core::animation::Keys, String> {
+                    let wrong = || format!("{ctx}: {key} must be a list of (time, x, y, z)");
+                    let list = match kw.get(key) {
+                        None => return Ok(Vec::new()),
+                        Some(Val::List(list)) => list,
+                        Some(_) => return Err(wrong()),
+                    };
+                    let key = |v: &Val| match v {
+                        Val::List(v) if v.len() == 4 => Ok((
+                            v[0].as_num(&ctx)?,
+                            [v[1].as_num(&ctx)?, v[2].as_num(&ctx)?, v[3].as_num(&ctx)?],
+                        )),
+                        _ => Err(wrong()),
+                    };
+                    list.iter().map(key).collect()
+                };
+                let motion = sculta_core::animation::Motion {
+                    rotation: keys("rot")?,
+                    position: keys("pos")?,
+                    scale: keys("scale")?,
+                };
+                let length = kw.get("length").map(|v| v.as_num(&ctx)).transpose()?;
+                let looped = kw.get("loop").map(|v| v.as_bool(&ctx)).transpose()?;
+                self.scene
+                    .animate(clip, part, motion)
+                    .and_then(|()| self.scene.set_clip(clip, length, looped))
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Bool(true));
             }
             "inst" | "instance" => {
                 let proto = kw

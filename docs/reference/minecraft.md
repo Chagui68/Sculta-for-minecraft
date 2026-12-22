@@ -1,6 +1,6 @@
 # Minecraft formats
 
-Sculta for Minecraft reads and writes six Minecraft formats, on top of everything Sculta does. They work in `load()`, `sculta eval --out`, `sculta inspect`, `sculta convert`, the MCP `export` tool and the WASM build.
+Sculta for Minecraft reads and writes six Minecraft formats, and writes a seventh for animations, on top of everything Sculta does. They work in `load()`, `sculta eval --out`, `sculta inspect`, `sculta convert`, the MCP `export` tool and the WASM build.
 
 | Format | Extension | What it is for | Texture |
 | --- | --- | --- | --- |
@@ -9,6 +9,7 @@ Sculta for Minecraft reads and writes six Minecraft formats, on top of everythin
 | Vanilla structure | `.nbt` | Structure blocks, `/place template`, data packs, mods | – |
 | Java model | `.json` | Block and item models of resource packs and mods | PNG next to it |
 | Bedrock geometry | `.geo.json` | Bedrock entities and blocks, GeckoLib | PNG next to it |
+| Bedrock animations | `.animation.json` | Bedrock entities, GeckoLib. Export only | – |
 | Blockbench project | `.bbmodel` | Editing and animating in Blockbench | Inside the file |
 
 ## Coordinates
@@ -52,7 +53,22 @@ Boxes, turned or not, become cubes. What happens to every other shape depends on
 - **`--blocks N`** sets how many cubes the longest side gets when a shape is rebuilt. The default is one per pixel, up to 96.
 - **Java models** may reach one block past each side of their own block. Larger ones are scaled down, with a warning.
 - **Bones:** `group("body/arm")` makes bones `body` and `arm`, one inside the other. `pivot((x, y, z))` sets the point a bone turns around. A part and a group with the same path share one bone.
-- **GeckoLib** loads the `.geo.json` files with cubes. Animations are not exported: make them in Blockbench from the `.bbmodel`.
+- **GeckoLib** loads the `.geo.json` files with cubes, and the `.animation.json` files.
+
+### Animations
+
+```text
+leg = box(4*p, 4*p, 12*p, at=(0, 0, 6*p)) | group("leg", pivot=(0, 0, 12*p))
+animate("walk", "leg", rot=[(t/4, 30*cos(t*pi/2), 0, 0) for t in range(5)])
+animate("walk", "leg", rot=[(0, 30, 0, 0), (0.5, -30, 0, 0), (1, 30, 0, 0)], pos=[(0, 0, 0, 0)], length=1, loop=true)
+```
+
+- `animate(clip, part)` moves a part or a group around its pivot. A key is `(time, x, y, z)`: seconds, then degrees for `rot`, scene units from rest for `pos`, and factors for `scale`. Values run straight between keys, so use a comprehension for curves.
+- Several calls with the same clip name build one clip. Naming the same part again replaces its keys, as the second line does above.
+- The clip lasts until its last key unless `length` says more, and starts over unless `loop=false`.
+- `sculta convert mob.sculta -o mob.geo.json,mob.animation.json` writes the model and its clips. A `.bbmodel` holds both.
+- A turn is written with the angles closest to those of the key before, so nothing spins the long way round.
+- Reading a `.bbmodel` keeps its bone clips. Keys with Molang expressions are skipped, and curved ones become straight, with a warning. `load_scene()` does not bring clips into a script.
 
 ### Textures
 
@@ -90,4 +106,5 @@ These belong to `sculta convert`. `sculta eval --out`, the MCP `export` tool and
 
 - `.schem`, `.litematic` and `.nbt` files open in the Python libraries litemapy and nbtlib with the expected blocks. 168 vanilla structures were imported.
 - Java, Bedrock and Blockbench models made of cubes were compared in Blockbench.
+- `.animation.json` files were read with the GeckoLib 4.4.9 parser: times, order and signs match.
 - `poly_mesh` and Blockbench meshes were read back by Sculta. They have not been tested in Bedrock Edition.

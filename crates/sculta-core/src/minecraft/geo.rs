@@ -257,6 +257,7 @@ pub(super) fn read(json: &Value, assets: Assets) -> Result<Imported, String> {
         return Err("geometry has no cubes or meshes".into());
     }
     Ok(Imported {
+        animations: Default::default(),
         pivots: used_pivots(&parts, pivots),
         parts,
         warnings,

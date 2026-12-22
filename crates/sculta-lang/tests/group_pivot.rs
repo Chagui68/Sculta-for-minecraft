@@ -130,3 +130,39 @@ fn mapping_world_vertices_preserves_group_pivot_settings() {
     let doc = gltf(&mapped.export_scene_glb_bytes(true).unwrap());
     assert_eq!(node(&doc, "rig")["translation"], json!([8.0, 10.0, -10.0]));
 }
+
+#[test]
+fn animate_gives_parts_and_groups_their_keys() {
+    let mut s = Scene::new();
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+hand = box(0.2, 0.2, 0.2) | group("body/arm", pivot=(0, 0, 1))
+animate("walk", "arm", rot=[(t/4, 30*sin(t*pi/2), 0, 0) for t in range(5)], pos=[(0, 0, 0, 0.5)])
+animate("walk", "hand", scale=[(0.25, 1, 2, 3)], length=2, loop=false)
+"#,
+    )
+    .unwrap();
+    let clip = &s.animations()["walk"];
+    assert_eq!((clip.length, clip.looped), (2.0, false));
+    let arm = &clip.bones["arm"];
+    assert_eq!(arm.rotation.len(), 5);
+    assert_eq!(arm.rotation[1].0, 0.25);
+    assert!((arm.rotation[1].1[0] - 30.0).abs() < 1e-9);
+    assert_eq!(arm.position, vec![(0.0, [0.0, 0.0, 0.5])]);
+    assert_eq!(clip.bones["hand"].scale, vec![(0.25, [1.0, 2.0, 3.0])]);
+}
+
+#[test]
+fn animate_says_what_is_wrong() {
+    let fails = |call: &str| {
+        let script = format!("hand = box(1, 1, 1)\n{call}");
+        eval_script(&mut Scene::new(), Dialect::Pipe, &script).unwrap_err()
+    };
+    assert!(fails(r#"animate("walk", "foot", rot=[(0, 0, 0, 0)])"#).contains("foot"));
+    assert!(fails(r#"animate("walk", "hand", rot=[(0, 0, 0)])"#).contains("(time, x, y, z)"));
+    assert!(fails(r#"animate("walk", "hand")"#).contains("rot="));
+    assert!(fails(r#"animate("walk", "hand", turn=[(0, 0, 0, 0)])"#).contains("turn"));
+    assert!(fails(r#"animate("walk", "hand", rot=[(1, 0, 0, 0)], length=0.5)"#).contains("length"));
+}

@@ -1,7 +1,9 @@
 //! Blockbench projects (`.bbmodel`), written in the generic format with the texture inside.
 
+use super::animation::{self, Target};
 use super::model::{
-    floats, from_scene, nums, side_uvs, turn, used_pivots, Builder, Image, Limits, Painted, SIDES,
+    floats, from_scene, num, nums, side_uvs, turn, used_pivots, Builder, Image, Limits, Painted,
+    SIDES,
 };
 use super::{to_sculta, Imported, MinecraftOptions, PIXELS};
 use crate::codecs::{base64_decode, base64_encode};
@@ -125,8 +127,46 @@ pub(super) fn write(
         }
     }
     outliner.reverse();
+    let mut animations = Vec::new();
+    let mut last_key = 0x0300_0000;
+    for (i, (name, clip)) in scene.animations().iter().enumerate() {
+        let mut animators = Map::new();
+        for (target, motion) in &clip.bones {
+            let Some(b) = model.bones.iter().position(|b| b.name == *target) else {
+                continue;
+            };
+            let mut keyframes = Vec::new();
+            for (channel, keys) in animation::channels(motion, scene) {
+                for (time, v) in keys {
+                    let [x, y, z] = v.map(num);
+                    last_key += 1;
+                    keyframes.push(json!({
+                        "channel": channel,
+                        "data_points": [{ "x": x, "y": y, "z": z }],
+                        "uuid": uuid(last_key),
+                        "time": num(time),
+                        "color": -1,
+                        "interpolation": "linear",
+                    }));
+                }
+            }
+            animators.insert(
+                uuid(0x0100_0000 + b),
+                json!({ "name": target, "type": "bone", "keyframes": keyframes }),
+            );
+        }
+        animations.push(json!({
+            "uuid": uuid(0x0400_0000 + i),
+            "name": name,
+            "loop": if clip.looped { "loop" } else { "once" },
+            "override": false,
+            "length": num(clip.length),
+            "snapping": 24,
+            "animators": animators,
+        }));
+    }
     let [width, height] = model.atlas.size;
-    let document = json!({
+    let mut document = json!({
         "meta": { "format_version": "4.10", "model_format": "free", "box_uv": false },
         "name": name,
         "model_identifier": name,
@@ -145,11 +185,15 @@ pub(super) fn write(
             "source": format!("{DATA_URI}{}", base64_encode(&model.atlas.png)),
         }],
     });
+    if !animations.is_empty() {
+        document["animations"] = animations.into();
+    }
     serde_json::to_vec(&document).map_err(|e| e.to_string())
 }
 
 /// One outliner group: its place in the tree and its rest pose.
 struct Group {
+    id: String,
     name: String,
     parent: Option<usize>,
     pivot: Vec3,
@@ -218,6 +262,7 @@ pub(super) fn read(json: &Value) -> Result<Imported, String> {
         let id = node["uuid"].as_str().unwrap_or_default();
         let data = details.get(id).copied().unwrap_or(node);
         groups.push(Group {
+            id: id.to_string(),
             name: data["name"].as_str().unwrap_or("group").to_string(),
             parent,
             pivot: Vec3::from_array(floats(&data["origin"]).unwrap_or([0.0; 3])),
@@ -320,8 +365,20 @@ pub(super) fn read(json: &Value) -> Result<Imported, String> {
     if out.is_empty() {
         return Err("project has no cubes or meshes".into());
     }
+    let target = |id: &str| {
+        let mut up = groups.iter().position(|g| g.id == id);
+        let name = groups[up?].name.as_str();
+        let mut rest = Vec::new();
+        while let Some(g) = up {
+            rest.push(groups[g].degrees);
+            up = groups[g].parent;
+        }
+        Some(Target { name, rest })
+    };
+    let animations = animation::read_project(json, target, &mut warnings);
     Ok(Imported {
         pivots: used_pivots(&out, pivots),
+        animations,
         parts: out,
         warnings,
         blocks: None,

@@ -1,6 +1,6 @@
 ---
 name: sculta
-description: Create, modify, inspect, convert, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, 26-format 3D/2D conversion, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, convert, render, and export watertight 3D polyhedral models in milliseconds using Sculta (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, 27-format 3D/2D conversion, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
 # Sculta — Headless 3D Modeling Skill
@@ -21,8 +21,8 @@ Pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM). Evaluates
 2. **Coordinates & units:** Z-up, default meters. Start mm/in parts with `units("mm")` (`--unit mm`). Primitives center at `(0,0,0)` unless `at=(x,y,z)` or `z0=Z` is set.
 3. **Skip routine checkpoints & extra PNG embeds.** `eval(strict=true)` auto-rolls back errors and non-manifold results (`WT!=ok`, `NM>0`, `SCULTA_BOOLEAN_APPROXIMATE`). Pass `inline: false` on `eval`/`export` when writing a `.png` to disk without needing it attached as a vision image in chat history. Use `mode: "shaded"|"section"|"wire"|"scale"` for diagnostic previews.
 4. **Multi-part scenes:** Always pass `scene: true` (MCP) or `--scene` (CLI) to export/render all named parts with materials intact—never boolean-merge separate objects just to preview them. Without `--scene`, only the last-modified part exports.
-5. **Minecraft:** 1 m = 1 block, 1/16 m = 1 pixel. `sculta convert house.sculta house.schem --mc-version 1.20.1`, `sculta convert mob.sculta mob.geo.json --cubes` (GeckoLib), `lamp.json --texture mymod:block/lamp`, `mob.bbmodel`; see `docs/reference/minecraft.md`.
-5. **Key syntax & pitfalls:** `#` starts comments (`//` is floor division; `/* */` unsupported). A list of meshes acts as its boolean union wherever a mesh is expected (`union([a, b])`, `plate | cut(_holes)`). Make through-cutters taller than the target plate, overlap `add()` joins slightly (`0.02`), and apply `bevel()` before `shell()`.
+5. **Minecraft:** 1 m = 1 block, 1/16 m = 1 pixel. `sculta convert house.sculta house.schem --mc-version 1.20.1`, `sculta convert mob.sculta mob.geo.json --cubes` (GeckoLib), `lamp.json --texture mymod:block/lamp`, `mob.bbmodel`. Animate parts and groups with `animate("walk", "leg", rot=[(t, rx, ry, rz), ...])` and export `mob.animation.json`. See `docs/reference/minecraft.md`.
+6. **Key syntax & pitfalls:** `#` starts comments (`//` is floor division; `/* */` unsupported). A list of meshes acts as its boolean union wherever a mesh is expected (`union([a, b])`, `plate | cut(_holes)`). Make through-cutters taller than the target plate, overlap `add()` joins slightly (`0.02`), and apply `bevel()` before `shell()`.
 
 ## 3. Limits (Know Upfront)
 

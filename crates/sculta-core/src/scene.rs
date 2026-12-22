@@ -1,6 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
+use crate::animation::{Animation, Motion};
 use crate::boolean::{
     boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck,
     ToolNudge, BOOLEAN_APPROXIMATE_CODE,
@@ -155,6 +156,7 @@ struct SceneSnapshot {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
+    animations: BTreeMap<String, Animation>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -202,6 +204,7 @@ pub struct Scene {
     part_groups: BTreeMap<String, String>,
     group_pivots: BTreeMap<String, Pivot>,
     group_frames: Arc<crate::import::GroupFrames>,
+    animations: BTreeMap<String, Animation>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
@@ -258,6 +261,7 @@ impl Scene {
             part_groups: BTreeMap::new(),
             group_pivots: BTreeMap::new(),
             group_frames: Arc::default(),
+            animations: BTreeMap::new(),
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
@@ -1556,6 +1560,7 @@ impl Scene {
                             "nbt",
                             "json",
                             "geo.json",
+                            "animation.json",
                             "bbmodel",
                             "dxf",
                             "step",
@@ -1615,7 +1620,8 @@ impl Scene {
     ) -> Result<(usize, Vec<String>), SceneError> {
         self.require_unperturbed_session()?;
         let opts = MinecraftOptions::default();
-        let exported = match part {
+        // The clips belong to the whole scene.
+        let exported = match part.filter(|_| format != Format::BedrockAnimation) {
             Some(name) => minecraft::single_part(self.get_part(name)?, self.unit, name)
                 .and_then(|scene| minecraft::export_to_file(&scene, format, path, &opts)),
             None => minecraft::export_to_file(self, format, path, &opts),
@@ -1733,6 +1739,7 @@ impl Scene {
             part_groups: self.part_groups.clone(),
             group_pivots: self.group_pivots.clone(),
             group_frames: Arc::clone(&self.group_frames),
+            animations: self.animations.clone(),
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
@@ -1750,6 +1757,7 @@ impl Scene {
         self.part_groups = snap.part_groups;
         self.group_pivots = snap.group_pivots;
         self.group_frames = snap.group_frames;
+        self.animations = snap.animations;
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
@@ -2395,6 +2403,85 @@ impl Scene {
         }
         self.revision += 1;
         Ok(())
+    }
+
+    /// Every clip by name.
+    pub fn animations(&self) -> &BTreeMap<String, Animation> {
+        &self.animations
+    }
+
+    /// Give a part or group, by its own name, its motion in a clip, in place of the one it had there.
+    /// A new clip loops.
+    pub fn animate(&mut self, clip: &str, bone: &str, motion: Motion) -> Result<(), SceneError> {
+        let fail = |why: String| SceneError::OpFailed(format!("animation '{clip}': {why}"));
+        if clip.trim().is_empty() {
+            return Err(fail("a clip needs a name".into()));
+        }
+        let found = self.placed_nodes().any(|n| {
+            n.name == bone || n.group.is_some_and(|g| g.split('/').any(|step| step == bone))
+        });
+        if !found {
+            return Err(fail(format!("no part or group is named '{bone}'")));
+        }
+        motion.check().map_err(|e| fail(format!("{bone}: {e}")))?;
+        let end = motion.end();
+        let entry = self.animations.entry(clip.to_string());
+        let clip = entry.or_insert_with(|| Animation {
+            length: 0.0,
+            looped: true,
+            bones: BTreeMap::new(),
+        });
+        clip.length = clip.length.max(end);
+        clip.bones.insert(bone.to_string(), motion);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Set how long a clip lasts, at least up to its last key, and whether it starts over.
+    pub fn set_clip(
+        &mut self,
+        clip: &str,
+        length: Option<f64>,
+        looped: Option<bool>,
+    ) -> Result<(), SceneError> {
+        let fail = |why: String| SceneError::OpFailed(format!("animation '{clip}': {why}"));
+        let found = self.animations.get_mut(clip);
+        let found = found.ok_or_else(|| fail("it has no bones yet".into()))?;
+        if let Some(length) = length {
+            let end = found.bones.values().map(Motion::end).fold(0.0, f64::max);
+            if !length.is_finite() || length < end {
+                return Err(fail(format!("length has to reach its last key, at {end} s")));
+            }
+            found.length = length;
+        }
+        found.looped = looped.unwrap_or(found.looped);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Add the clips of another scene, its distances times `scale`. Returns what found no bone.
+    pub(crate) fn copy_animations(
+        &mut self,
+        from: &BTreeMap<String, Animation>,
+        scale: f64,
+    ) -> Vec<String> {
+        let mut lost = Vec::new();
+        for (name, clip) in from {
+            for (bone, motion) in &clip.bones {
+                let mut motion = motion.clone();
+                for (_, v) in &mut motion.position {
+                    *v = v.map(|v| v * scale);
+                }
+                if let Err(e) = self.animate(name, bone, motion) {
+                    lost.push(e.to_string());
+                }
+            }
+            if self.animations.contains_key(name) {
+                // Its length was already checked where it comes from.
+                let _ = self.set_clip(name, Some(clip.length), Some(clip.looped));
+            }
+        }
+        lost
     }
 
     /// Look up the hierarchical group path assigned to a named part, if any.
