@@ -1,6 +1,7 @@
 //! Vanilla full-cube blocks with their average texture colour, and Minecraft data versions.
 
 /// Side-texture average (display sRGB, averaged in linear light) of the opaque full cubes of 1.20.1.
+/// Made by `scripts/minecraft_palette.py`.
 #[rustfmt::skip]
 const BLOCKS: &[(&str, [u8; 3])] = &[
     ("acacia_log", [105, 98, 88]), ("acacia_planks", [170, 91, 51]), ("acacia_wood", [105, 98, 88]),

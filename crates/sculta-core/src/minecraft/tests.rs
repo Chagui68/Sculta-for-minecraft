@@ -333,6 +333,37 @@ fn round_shapes_become_cubes_where_meshes_do_not_exist() {
 }
 
 #[test]
+fn unwrapped_parts_get_a_sheet_to_paint_and_mirrored_ones_share_it() {
+    let mut limb = make_cylinder(0.25, 1.0, 16, 1);
+    crate::uv::unwrap_lscm(&mut limb, 60.0, 0.01).unwrap();
+    let mut other = limb.clone();
+    for v in &mut other.verts {
+        v.x = -v.x - 1.0;
+    }
+    for f in &mut other.faces {
+        f.verts.reverse();
+        f.uvs.reverse();
+    }
+    let sheet = |parts: &[(&str, &PolyMesh)]| {
+        let mut scene = Scene::new();
+        for (name, mesh) in parts {
+            scene.set_part(*name, (*mesh).clone()).unwrap();
+        }
+        let opts = MinecraftOptions::default();
+        let out = minecraft::export_scene(&scene, Format::BedrockGeo, "limb", &opts).unwrap();
+        let json: Value = serde_json::from_slice(&out.bytes).unwrap();
+        let geometry = &json["minecraft:geometry"][0];
+        let bones = geometry["bones"].as_array().unwrap().iter();
+        let uvs = bones.map(|b| b["poly_mesh"]["uvs"].as_array().unwrap().len());
+        let width = geometry["description"]["texture_width"].as_u64().unwrap();
+        (width, uvs.collect::<Vec<_>>())
+    };
+    let (alone, uvs) = sheet(&[("a", &limb)]);
+    assert!(alone >= 32 && uvs[0] >= 32, "{alone} {uvs:?}");
+    assert_eq!(sheet(&[("a", &limb), ("b", &other)]).0, alone);
+}
+
+#[test]
 fn flat_items_take_the_shape_of_their_texture() {
     // An L of three pixels in a 4 x 4 texture, in two animation frames.
     let mut pixels = vec![0u8; 4 * 8 * 4];

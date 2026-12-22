@@ -6,6 +6,9 @@ use std::collections::HashMap;
 
 const MAX_PIXELS: usize = 1 << 26;
 
+/// The sorted UV corners of an unwrapped part, as bits.
+pub(super) type Layout = Vec<[u32; 2]>;
+
 /// Where a face takes its colour from until [`Atlas::finish`] places everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
@@ -19,6 +22,7 @@ pub(super) enum Source {
 pub(super) struct Atlas {
     swatches: Vec<([usize; 2], [u8; 4])>,
     shared: HashMap<[u8; 4], usize>,
+    sheets: HashMap<(Layout, [u8; 4]), Source>,
     images: Vec<Vec<u8>>,
 }
 
@@ -46,6 +50,16 @@ impl Atlas {
     pub fn swatch(&mut self, size: [usize; 2], color: [u8; 4]) -> Source {
         self.swatches.push((size, color));
         Source::Swatch(self.swatches.len() - 1)
+    }
+
+    /// The blank sheet of an unwrapped part. Parts with the same layout, such as mirrored limbs, share it.
+    pub fn sheet(&mut self, layout: Layout, size: [usize; 2], color: [u8; 4]) -> Source {
+        if let Some(&found) = self.sheets.get(&(layout.clone(), color)) {
+            return found;
+        }
+        let source = self.swatch(size, color);
+        self.sheets.insert((layout, color), source);
+        source
     }
 
     /// One small patch for every face of the same colour.

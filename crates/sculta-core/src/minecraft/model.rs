@@ -3,7 +3,7 @@
 //! Coordinates are Minecraft pixels, right-handed and Y-up: `+X` east, `-Z` north (the front).
 //! Rotations are degrees around X, then Y, then Z, the order Blockbench and Bedrock use.
 
-use super::texture::{Atlas, Packed, Source};
+use super::texture::{Atlas, Layout, Packed, Source};
 use super::{components, to_minecraft, to_sculta, MinecraftOptions, PIXELS};
 use crate::export_opts::effective_pivot;
 use crate::formats::{face_rgba_u8, fill_interior};
@@ -478,6 +478,33 @@ pub(super) fn turn(p: Vec3, pivot: Vec3, degrees: [f64; 3]) -> Vec3 {
     (p - pivot).rotate_x(x).rotate_y(y).rotate_z(z) + pivot
 }
 
+/// Size and colour of the blank sheet for an unwrapped part of one colour, so it can be painted, and its
+/// layout: a copy or a mirror image has the same one.
+fn paintable(mesh: &PolyMesh, faces: &[usize]) -> Option<([usize; 2], [u8; 4], Layout)> {
+    let color = color_of(mesh, *faces.first()?);
+    let (mut surface, mut sheet) = (0.0, 0.0);
+    for &fi in faces {
+        let f = &mesh.faces[fi];
+        let inside = f.uvs.iter().flatten().all(|c| (-1e-4..=1.0001).contains(c));
+        if f.uvs.len() != f.verts.len() || !inside || color_of(mesh, fi) != color {
+            return None;
+        }
+        for [a, b, c] in mesh.triangulate_face_corners(fi) {
+            let [p, q, r] = [a, b, c].map(|i| mesh.verts[f.verts[i]]);
+            surface += (q - p).cross(r - p).len() / 2.0;
+            let [p, q, r] = [a, b, c].map(|i| f.uvs[i].map(f64::from));
+            let cross = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+            sheet += cross.abs() / 2.0;
+        }
+    }
+    // One texel per model pixel.
+    let side = (surface / sheet).sqrt().ceil();
+    let corners = faces.iter().flat_map(|&fi| &mesh.faces[fi].uvs);
+    let mut layout: Layout = corners.map(|uv| uv.map(f32::to_bits)).collect();
+    layout.sort_unstable();
+    (sheet > 1e-9 && side <= 4096.0).then(|| ([side.max(1.0) as usize; 2], color, layout))
+}
+
 fn add_faces(
     mesh: &PolyMesh,
     faces: &[usize],
@@ -485,19 +512,21 @@ fn add_faces(
     out: &mut Vec<SmallVec<[Corner; 4]>>,
 ) {
     let normals = mesh.compute_corner_normals();
+    let sheet = paintable(mesh, faces).map(|(size, color, layout)| atlas.sheet(layout, size, color));
     for &fi in faces {
         let f = &mesh.faces[fi];
-        let source = match png_of(mesh, fi) {
-            Some(png) => atlas.image(png),
-            None => atlas.shared(color_of(mesh, fi)),
+        let source = match (png_of(mesh, fi), sheet) {
+            (Some(png), _) => atlas.image(png),
+            (None, Some(sheet)) => sheet,
+            (None, None) => atlas.shared(color_of(mesh, fi)),
         };
         let corner = |i: usize| Corner {
             position: mesh.verts[f.verts[i]],
             normal: normals[fi][i],
             source,
             uv: match source {
-                Source::Image(_) => f.uvs[i].map(f64::from),
-                Source::Swatch(_) => [0.5, 0.5],
+                Source::Swatch(_) if sheet != Some(source) => [0.5, 0.5],
+                _ => f.uvs[i].map(f64::from),
             },
         };
         if f.verts.len() <= 4 {

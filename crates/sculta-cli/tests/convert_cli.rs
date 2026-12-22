@@ -288,7 +288,7 @@ fn convert_positional_multi_output_units_axes_and_inspect() {
 fn convert_minecraft_flags_and_round_trip() {
     let dir = temp_dir("minecraft");
     let script = dir.join("tower.sculta");
-    std::fs::write(&script, "tower = box(3, 2, 6, z0=0)\n").expect("write script");
+    std::fs::write(&script, "tower = box(2, 1, 2, z0=0)\n").expect("write script");
     let run = |args: &[&str]| {
         Command::new(sculta_bin())
             .current_dir(&dir)
@@ -302,7 +302,7 @@ fn convert_minecraft_flags_and_round_trip() {
         "tower.sculta",
         "tower.schem",
         "--blocks",
-        "6",
+        "2",
         "--mc-version",
         "1.21.11",
     ]);
@@ -341,7 +341,7 @@ fn convert_minecraft_flags_and_round_trip() {
             String::from_utf8_lossy(&seen.stderr)
         );
         let text = String::from_utf8_lossy(&seen.stdout).to_string();
-        assert!(text.contains("size=[3.00,2.00,6.00]"), "{file}: {text}");
+        assert!(text.contains("size=[2.00,1.00,2.00]"), "{file}: {text}");
     }
 
     for bad in [["--blocks", "0"], ["--mc-version", "banana"]] {
