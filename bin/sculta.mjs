@@ -63,6 +63,8 @@ async function preloadLocalAssets(session, code, seen = new Set(), depth = 0) {
       if (!info.isFile() || info.size > MAX_IMPORT_BYTES) continue;
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
+      // The engine asks for the text as it is written, with the "\\" of a Windows path
+      if (m[3] !== key) session.insertAsset(m[3], bytes);
       if (fnName === "include") {
         await preloadLocalAssets(session, bytes.toString("utf-8"), seen, depth + 1);
       }
@@ -256,9 +258,11 @@ async function main() {
           usageErr(err instanceof Error ? err.message : String(err));
         }
       }
-      session.insertAsset(filePath, bytes);
+      // The script does not read "\\" as one backslash, so a Windows path goes in with slashes
+      const asset = filePath.replaceAll("\\", "/");
+      session.insertAsset(asset, bytes);
       const yupArg = yup === null ? "" : `, yup=${yup ? "true" : "false"}`;
-      const obs = session.eval(`mesh = load(${JSON.stringify(filePath)}${yupArg})`, {
+      const obs = session.eval(`mesh = load(${JSON.stringify(asset)}${yupArg})`, {
         dialect: "pipe",
         strict: false,
       });
