@@ -4,7 +4,7 @@ Use this guide to connect an AI coding agent, cloud VM, or local LLM to Sculta o
 
 ## Option A: Connect via MCP (recommended for interactive agents)
 
-Sculta exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling `721` `o200k` tokens.
+Sculta exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling about 1,300 `o200k` tokens.
 
 ### Zero-install setup with npm (`sculta-mcp`)
 
@@ -15,7 +15,7 @@ Add the following entry to your MCP client configuration (`.mcp.json` for Claude
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
     }
   }
 }
@@ -29,7 +29,8 @@ If you built the native workspace (`cargo build --release`), point the client at
 {
   "mcpServers": {
     "sculta": {
-      "command": "/absolute/path/to/sculta/target/release/sculta-mcp"
+      "command": "/absolute/path/to/sculta/target/release/sculta-mcp",
+      "args": ["--root", "/path/to/project"]
     }
   }
 }
