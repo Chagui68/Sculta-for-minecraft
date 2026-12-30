@@ -23,6 +23,7 @@ pub(super) fn write(
     let limits = Limits {
         meshes: true,
         rotation: &|_| true,
+        blocks: false,
     };
     let model = from_scene(scene, opts, &limits, warnings)?;
     let size = model.atlas.size.map(|s| s as f64);

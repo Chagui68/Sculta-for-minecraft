@@ -32,6 +32,7 @@ pub(super) fn write(
     let limits = Limits {
         meshes: false,
         rotation: &rotation,
+        blocks: false,
     };
     let model = from_scene(scene, opts, &limits, warnings)?;
 

@@ -20,6 +20,8 @@ pub(super) enum Source {
 
 #[derive(Default)]
 pub(super) struct Atlas {
+    /// Only the colours matter, not the room to paint on them.
+    pub flat: bool,
     swatches: Vec<([usize; 2], [u8; 4])>,
     shared: HashMap<[u8; 4], usize>,
     sheets: HashMap<(Layout, [u8; 4]), Source>,
@@ -30,6 +32,7 @@ pub(super) struct Atlas {
 pub(super) struct Packed {
     pub png: Vec<u8>,
     pub size: [usize; 2],
+    colors: Vec<[u8; 4]>,
     swatches: Vec<[f64; 4]>,
     images: Vec<[f64; 4]>,
 }
@@ -43,11 +46,20 @@ impl Packed {
         };
         [x + uv[0] * w, y + uv[1] * h]
     }
+
+    /// The flat colour of a source, unless it is an image.
+    pub fn color(&self, source: Source) -> Option<[u8; 4]> {
+        match source {
+            Source::Swatch(i) => self.colors.get(i).copied(),
+            Source::Image(_) => None,
+        }
+    }
 }
 
 impl Atlas {
     /// A rectangle of its own for one cube side, so it can be painted over later.
     pub fn swatch(&mut self, size: [usize; 2], color: [u8; 4]) -> Source {
+        let size = if self.flat { [1; 2] } else { size };
         self.swatches.push((size, color));
         Source::Swatch(self.swatches.len() - 1)
     }
@@ -101,6 +113,7 @@ impl Atlas {
             return Ok(Packed {
                 png: png.clone(),
                 size,
+                colors: Vec::new(),
                 swatches: Vec::new(),
                 images: vec![[0.0, 0.0, size[0] as f64, size[1] as f64]],
             });
@@ -137,6 +150,7 @@ impl Atlas {
         Ok(Packed {
             png: encode_rgba_png(size[0], size[1], &rgba),
             size,
+            colors: self.swatches.iter().map(|s| s.1).collect(),
             swatches,
             images: rects,
         })

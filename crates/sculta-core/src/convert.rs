@@ -64,6 +64,15 @@ pub enum Format {
     /// Bedrock animations, also read by GeckoLib. They hold no shape.
     #[serde(rename = "animation.json")]
     BedrockAnimation,
+    /// Block display entity with its clips, for a plugin that poses it.
+    #[serde(rename = "rig.json")]
+    DisplayRig,
+    /// Block display entity with its clips, as a data pack.
+    #[serde(rename = "datapack.zip")]
+    Datapack,
+    /// Page that plays the clips of a block display entity.
+    #[serde(rename = "preview.html")]
+    DisplayPreview,
     /// Blockbench project.
     BbModel,
     Dxf,
@@ -125,6 +134,9 @@ impl Format {
         "json",
         "geo.json",
         "animation.json",
+        "rig.json",
+        "datapack.zip",
+        "preview.html",
         "bbmodel",
         "dxf",
         "step",
@@ -165,6 +177,9 @@ impl Format {
             "json" => Ok(Self::JavaModel),
             "geo.json" => Ok(Self::BedrockGeo),
             "animation.json" => Ok(Self::BedrockAnimation),
+            "rig.json" => Ok(Self::DisplayRig),
+            "datapack.zip" => Ok(Self::Datapack),
+            "preview.html" => Ok(Self::DisplayPreview),
             "bbmodel" => Ok(Self::BbModel),
             "dxf" => Ok(Self::Dxf),
             "step" | "stp" => Ok(Self::Step),
@@ -187,12 +202,21 @@ impl Format {
         Self::from_extension(&Self::path_extension(path))
     }
 
-    /// Lowercase extension of a path without its dot, `geo.json` and `animation.json` counting as one.
+    /// Extensions made of two.
+    pub(crate) const DOUBLE_EXTENSIONS: [&'static str; 5] = [
+        "geo.json",
+        "animation.json",
+        "rig.json",
+        "datapack.zip",
+        "preview.html",
+    ];
+
+    /// Lowercase extension of a path without its dot, those of [`Self::DOUBLE_EXTENSIONS`] counting as one.
     #[must_use]
     pub fn path_extension(path: &Path) -> String {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let lower = name.to_ascii_lowercase();
-        for double in ["geo.json", "animation.json"] {
+        for double in Self::DOUBLE_EXTENSIONS {
             if lower.strip_suffix(double).is_some_and(|n| n.ends_with('.')) {
                 return double.into();
             }
@@ -218,7 +242,18 @@ impl Format {
                 | Self::JavaModel
                 | Self::BedrockGeo
                 | Self::BedrockAnimation
+                | Self::DisplayRig
+                | Self::Datapack
+                | Self::DisplayPreview
                 | Self::BbModel
+        )
+    }
+
+    /// Whether the format is about the clips of a whole scene, so that one part of it says nothing.
+    pub(crate) const fn holds_clips(self) -> bool {
+        matches!(
+            self,
+            Self::BedrockAnimation | Self::DisplayRig | Self::Datapack | Self::DisplayPreview
         )
     }
 
@@ -247,6 +282,9 @@ impl Format {
             Self::JavaModel => "json",
             Self::BedrockGeo => "geo.json",
             Self::BedrockAnimation => "animation.json",
+            Self::DisplayRig => "rig.json",
+            Self::Datapack => "datapack.zip",
+            Self::DisplayPreview => "preview.html",
             Self::BbModel => "bbmodel",
             Self::Dxf => "dxf",
             Self::Step => "step",
@@ -287,7 +325,9 @@ impl Format {
             Self::Blend => true,
             #[cfg(target_arch = "wasm32")]
             Self::Blend => false,
-            Self::Step | Self::Png | Self::BedrockAnimation => false,
+            Self::Step | Self::Png => false,
+            Self::BedrockAnimation | Self::DisplayRig => false,
+            Self::Datapack | Self::DisplayPreview => false,
         }
     }
 
@@ -1370,7 +1410,7 @@ fn export_minecraft(
     let same = structure && opts.minecraft.blocks.is_none() && upright;
     let left_out = !upright && !loaded.scene.animations().is_empty();
     let why = "animations cannot follow --to-up z: leave the up axis as it is to keep them";
-    if left_out && format == Format::BedrockAnimation {
+    if left_out && format.holds_clips() {
         return Err(ConvertError::Export(why.into()));
     }
     match loaded.blocks.as_ref().filter(|_| same) {

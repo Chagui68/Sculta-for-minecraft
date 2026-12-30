@@ -2118,9 +2118,9 @@ impl Scene {
                         .map_err(SceneError::OpFailed);
                 }
                 // The formats handled above. `export_scene_path` can write a few more, but only to a file.
-                const IN_MEMORY: [&str; 26] = [
+                const IN_MEMORY: [&str; 29] = [
                     "glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf",
-                    "x3d", "wrl", "vox", "schem", "litematic", "nbt", "json", "geo.json", "animation.json", "bbmodel", "dxf", "step", "stp", "png", "svg",
+                    "x3d", "wrl", "vox", "schem", "litematic", "nbt", "json", "geo.json", "animation.json", "rig.json", "datapack.zip", "preview.html", "bbmodel", "dxf", "step", "stp", "png", "svg",
                 ];
                 Err(unknown_scene_format(ext, &IN_MEMORY))
             }
@@ -2168,7 +2168,7 @@ impl Scene {
         self.require_unperturbed_session()?;
         let opts = MinecraftOptions::default();
         // The clips belong to the whole scene.
-        let exported = match part.filter(|_| format != Format::BedrockAnimation) {
+        let exported = match part.filter(|_| !format.holds_clips()) {
             Some(name) => minecraft::single_part(self.get_part(name)?, self.unit, name)
                 .and_then(|scene| minecraft::export_to_file(&scene, format, path, &opts)),
             None => minecraft::export_to_file(self, format, path, &opts),

@@ -3,6 +3,7 @@
 //! Coordinates are Minecraft pixels, right-handed and Y-up: `+X` east, `-Z` north (the front).
 //! Rotations are degrees around X, then Y, then Z, the order Blockbench and Bedrock use.
 
+use super::structure::block_of;
 use super::texture::{Atlas, Layout, Packed, Source};
 use super::{components, to_minecraft, to_sculta, MinecraftOptions, PIXELS};
 use crate::export_opts::effective_pivot;
@@ -51,6 +52,12 @@ impl SideUv {
         );
         [tl[0], tl[1], br[0], br[1]]
     }
+
+    /// Number of the block this side shows, with [`Limits::blocks`].
+    pub fn block(&self, atlas: &Packed) -> Option<usize> {
+        let [r, g, b, _] = atlas.color(self.source)?;
+        Some(usize::from(r) << 16 | usize::from(g) << 8 | usize::from(b))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +101,8 @@ pub(super) struct Bone {
 pub(super) struct Model {
     pub bones: Vec<Bone>,
     pub atlas: Packed,
+    /// With [`Limits::blocks`], every block used and whether it glows.
+    pub blocks: Vec<(String, bool)>,
 }
 
 /// What the target format can store.
@@ -102,6 +111,8 @@ pub(super) struct Limits<'a> {
     pub meshes: bool,
     /// Whether a cube may have this rotation.
     pub rotation: &'a dyn Fn([f64; 3]) -> bool,
+    /// Paint with whole blocks instead of a texture.
+    pub blocks: bool,
 }
 
 /// Every part becomes a bone, and every group a parent bone.
@@ -116,6 +127,8 @@ pub(super) fn from_scene(
     let mut bones: Vec<Bone> = Vec::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
     let mut atlas = Atlas::default();
+    atlas.flat = limits.blocks;
+    let (mut blocks, mut nearest) = (Vec::new(), HashMap::new());
     let mut rebuilt = Vec::new();
 
     let mut nodes: Vec<_> = scene.placed_nodes().collect();
@@ -157,6 +170,12 @@ pub(super) fn from_scene(
         for v in &mut mesh.verts {
             *v = to_pixels(*v);
         }
+        if limits.blocks {
+            let block = |mesh: &PolyMesh, fi| {
+                block_of(node.name, mesh, fi, &mut nearest, opts.data_version)
+            };
+            paint_blocks(&mut mesh, block, &mut blocks);
+        }
         let bone = &mut bones[bone];
         let mut rest = Vec::new();
         let all: Vec<usize> = (0..mesh.faces.len()).collect();
@@ -192,7 +211,38 @@ pub(super) fn from_scene(
     Ok(Model {
         bones,
         atlas: atlas.finish()?,
+        blocks,
     })
+}
+
+/// Replace the materials by one per block. Its colour is the number of the block, so that cubes of
+/// different blocks stay apart whatever they look like.
+fn paint_blocks(
+    mesh: &mut PolyMesh,
+    mut block: impl FnMut(&PolyMesh, usize) -> String,
+    blocks: &mut Vec<(String, bool)>,
+) {
+    let mut ids = Vec::with_capacity(mesh.faces.len());
+    for fi in 0..mesh.faces.len() {
+        let material = mesh.materials.get(usize::from(mesh.faces[fi].mat_id));
+        let glows = material.is_some_and(|m| m.emissive_strength > 0.0 && m.emissive != [0.0; 3]);
+        let found = (block(mesh, fi), glows);
+        let id = blocks.iter().position(|b| *b == found);
+        ids.push(id.unwrap_or_else(|| {
+            blocks.push(found);
+            blocks.len() - 1
+        }));
+    }
+    for (face, id) in mesh.faces.iter_mut().zip(ids) {
+        face.mat_id = id as u16;
+        face.colors.clear();
+    }
+    let number = |i: usize| [i >> 16, i >> 8, i, 255].map(|v| (v & 255) as f32 / 255.0);
+    let materials = (0..blocks.len()).map(|i| Material {
+        color: number(i),
+        ..Default::default()
+    });
+    mesh.materials = materials.collect();
 }
 
 fn push_bone(bones: &mut Vec<Bone>, name: &str, parent: Option<usize>, pivot: Vec3) -> usize {

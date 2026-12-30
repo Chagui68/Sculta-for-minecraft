@@ -1,0 +1,37 @@
+# A stone golem made of block displays: 1 metre is 1 block. It looks towards -Y, so its right is -X.
+# sculta convert golem.sculta -o golem.preview.html,golem.datapack.zip,golem.rig.json --mc-version 1.21.11
+
+# Every group is a bone and turns around its pivot. The outermost one carries all the others.
+hips = box(0.8, 0.5, 0.4, at=(0, 0, 1.3)) | mat("minecraft:cobblestone") | group("root/pelvis", pivot=(0, 0, 1.2))
+torso = box(1.3, 0.7, 1.0, at=(0, 0, 2.0)) | mat("minecraft:stone_bricks") | group("root/pelvis/chest", pivot=(0, 0, 1.45))
+core = box(0.4, 0.1, 0.4) | rot(0, 45, 0) | move(0, -0.36, 2.05) | mat("minecraft:sea_lantern", emissive=(0.7, 0.9, 1)) | group("root/pelvis/chest")
+skull = box(0.6, 0.6, 0.55, at=(0, 0, 2.8)) | mat("minecraft:stone_bricks") | group("root/pelvis/chest/head", pivot=(0, 0, 2.5))
+eye_r = box(0.12, 0.04, 0.08, at=(-0.15, -0.31, 2.85)) | mat("minecraft:sea_lantern", emissive=(0.7, 0.9, 1)) | group("root/pelvis/chest/head")
+eye_l = eye_r | move(0.3, 0, 0) | group("root/pelvis/chest/head")
+
+upper_arm_r = box(0.4, 0.45, 0.9, at=(-0.87, 0, 2.05)) | mat("minecraft:cobblestone") | group("root/pelvis/chest/arm_r", pivot=(-0.7, 0, 2.4))
+upper_arm_l = upper_arm_r | move(1.74, 0, 0) | group("root/pelvis/chest/arm_l", pivot=(0.7, 0, 2.4))
+fist_r = box(0.5, 0.55, 0.8, at=(-0.87, 0, 1.2)) | mat("minecraft:stone_bricks") | group("root/pelvis/chest/arm_r/forearm_r", pivot=(-0.87, 0, 1.6))
+fist_l = fist_r | move(1.74, 0, 0) | group("root/pelvis/chest/arm_l/forearm_l", pivot=(0.87, 0, 1.6))
+
+thigh_r = box(0.4, 0.45, 0.6, at=(-0.28, 0, 0.9)) | mat("minecraft:cobblestone") | group("root/pelvis/leg_r", pivot=(-0.28, 0, 1.2))
+thigh_l = thigh_r | move(0.56, 0, 0) | group("root/pelvis/leg_l", pivot=(0.28, 0, 1.2))
+foot_r = box(0.46, 0.6, 0.6, at=(-0.28, -0.05, 0.3)) | mat("minecraft:stone_bricks") | group("root/pelvis/leg_r/shin_r", pivot=(-0.28, 0, 0.6))
+foot_l = foot_r | move(0.56, 0, 0) | group("root/pelvis/leg_l/shin_l", pivot=(0.28, 0, 0.6))
+
+# Keys are (seconds, x, y, z). A limb that hangs goes forwards with a negative turn around X.
+animate("idle", "chest", rot=[(t/4, 2*sin(t*pi/6), 0, 0) for t in range(13)])
+animate("idle", "head", rot=[(0, 0, 0, 0), (1, 0, 0, 12), (2, 0, 0, -12), (3, 0, 0, 0)])
+
+animate("walk", "root", pos=[(t/8, 0, 0, 0.06*abs(sin(t*pi/4))) for t in range(9)])
+animate("walk", "leg_r", rot=[(t/8, 28*sin(t*pi/4), 0, 0) for t in range(9)])
+animate("walk", "leg_l", rot=[(t/8, -28*sin(t*pi/4), 0, 0) for t in range(9)])
+animate("walk", "shin_r", rot=[(t/8, max(0, 35*cos(t*pi/4)), 0, 0) for t in range(9)])
+animate("walk", "shin_l", rot=[(t/8, max(0, -35*cos(t*pi/4)), 0, 0) for t in range(9)])
+animate("walk", "arm_r", rot=[(t/8, -22*sin(t*pi/4), 0, 0) for t in range(9)])
+animate("walk", "arm_l", rot=[(t/8, 22*sin(t*pi/4), 0, 0) for t in range(9)])
+
+# Both fists go up and come down on the ground, once.
+animate("slam", "chest", rot=[(0, 0, 0, 0), (0.6, -18, 0, 0), (0.8, 40, 0, 0), (1.2, 40, 0, 0), (1.7, 0, 0, 0)], loop=false)
+animate("slam", "arm_r", rot=[(0, 0, 0, 0), (0.6, -165, 0, -12), (0.8, -75, 0, 0), (1.2, -75, 0, 0), (1.7, 0, 0, 0)])
+animate("slam", "arm_l", rot=[(0, 0, 0, 0), (0.6, -165, 0, 12), (0.8, -75, 0, 0), (1.2, -75, 0, 0), (1.7, 0, 0, 0)])

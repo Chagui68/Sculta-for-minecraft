@@ -1,4 +1,5 @@
-//! Minecraft formats: block/item, Bedrock/GeckoLib and Blockbench models, and block structures.
+//! Minecraft formats: block/item, Bedrock/GeckoLib and Blockbench models, block structures, and
+//! entities made of block displays.
 //!
 //! Sculta's front (`-Y`) becomes Minecraft's north (`-Z`), the side entity models look towards.
 //! One metre is one block, which is 16 model pixels.
@@ -6,6 +7,7 @@
 mod animation;
 mod bbmodel;
 mod blocks;
+mod displays;
 mod geo;
 mod java;
 mod model;
@@ -107,6 +109,18 @@ pub fn export_scene(
         Format::BedrockGeo => geo::write(scene, &name, opts, &mut warnings)?,
         Format::BedrockAnimation => (animation::write(scene)?, None),
         Format::BbModel => (bbmodel::write(scene, &name, opts, &mut warnings)?, None),
+        Format::DisplayRig => (
+            displays::write_rig(scene, &name, opts, &mut warnings)?,
+            None,
+        ),
+        Format::Datapack => (
+            displays::write_datapack(scene, &name, opts, &mut warnings)?,
+            None,
+        ),
+        Format::DisplayPreview => (
+            displays::write_preview(scene, &name, opts, &mut warnings)?,
+            None,
+        ),
         other => return Err(format!(".{other} is not a Minecraft format")),
     };
     Ok(Exported {
@@ -309,12 +323,14 @@ pub fn find_asset(model: &Path, kind: &str, id: &str, depth: usize) -> Option<Ve
         .find_map(|p| read(&p))
 }
 
-/// File name without its extension, `.geo.json` and `.animation.json` counting as one.
+/// File name without its extension, double ones such as `.geo.json` counting as one.
 #[must_use]
 pub fn file_stem(path: &Path) -> &str {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-    stem.strip_suffix(".geo")
-        .or_else(|| stem.strip_suffix(".animation"))
+    let first = Format::DOUBLE_EXTENSIONS.iter();
+    first
+        .filter_map(|ext| ext.split_once('.'))
+        .find_map(|(first, _)| stem.strip_suffix(first)?.strip_suffix('.'))
         .unwrap_or(stem)
 }
 

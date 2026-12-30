@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Block display preview</title>
+<style>
+  :root { color-scheme: light dark; --ground: #eceef1; --ink: #1d2127; --line: #b9bec7; }
+  @media (prefers-color-scheme: dark) { :root { --ground: #1b1e23; --ink: #e6e8eb; --line: #474d57; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 14px/1.4 system-ui, sans-serif; }
+  canvas { flex: 1; min-height: 0; width: 100%; touch-action: none; cursor: grab; }
+  form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); }
+  label { display: flex; gap: 8px; align-items: center; }
+  .time { flex: 1 1 260px; }
+  .time input { flex: 1; min-width: 0; }
+  button, select { font: inherit; min-height: 32px; padding: 4px 12px; }
+  output { font-variant-numeric: tabular-nums; min-width: 9ch; }
+  #error { padding: 16px; }
+</style>
+<canvas id="view" aria-label="The entity in 3D: drag to turn it, scroll to zoom"></canvas>
+<p id="error" hidden>This page needs WebGL, which is off in this browser.</p>
+<form onsubmit="return false">
+  <strong id="name"></strong>
+  <label>Clip <select id="clip"></select></label>
+  <button id="play" type="button">Pause</button>
+  <label class="time">Time <input id="time" type="range" min="0" step="0.05" value="0"><output id="tick"></output></label>
+  <label>Speed <input id="speed" type="range" min="0.1" max="2" step="0.1" value="1"><output id="rate"></output></label>
+</form>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+$("name").textContent = document.title = data.name;
+$("clip").append(new Option("Rest pose", -1), ...data.clips.map((c, i) => new Option(c.name + (c.loop ? "" : " (once)"), i)));
+
+// A display that stays as it was is null in the file: carry its last shape on.
+for (const clip of data.clips) {
+  let last = data.rest;
+  for (const frame of clip.frames) last = frame[2] = frame[2].map((shape, i) => shape || last[i]);
+}
+
+const lerp = (a, b, x) => a + (b - a) * x;
+/** The way the game goes from one shape to the next: straight lines, and the short way round for turns. */
+function between(a, b, x) {
+  if (a === b) return a;
+  const out = a.map((v, i) => lerp(v, b[i], x));
+  let dot = 0;
+  for (let k = 3; k < 7; k++) dot += a[k] * b[k];
+  const sign = dot < 0 ? -1 : 1, angle = Math.acos(Math.min(1, dot * sign));
+  if (angle > 1e-3) {
+    const p = Math.sin((1 - x) * angle) / Math.sin(angle), q = Math.sin(x * angle) / Math.sin(angle) * sign;
+    for (let k = 3; k < 7; k++) out[k] = a[k] * p + b[k] * q;
+  }
+  return out;
+}
+function shapesAt(clip, tick) {
+  if (!clip) return data.rest;
+  const frames = clip.frames;
+  let i = frames.findIndex(([start, ticks]) => tick < start + ticks);
+  if (i < 0) i = frames.length - 1;
+  const [start, ticks, to] = frames[i];
+  const from = i ? frames[i - 1][2] : clip.loop ? frames[frames.length - 1][2] : data.rest;
+  const x = Math.min(1, (tick - start) / ticks);
+  return to.map((shape, k) => between(from[k], shape, x));
+}
+
+const canvas = $("view"), gl = canvas.getContext("webgl", { antialias: true });
+if (!gl) { $("error").hidden = false; canvas.hidden = true; } else start();
+
+function start() {
+  const shader = (type, source) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, source);
+    gl.compileShader(s);
+    return s;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, `
+    attribute vec3 at, normal;
+    uniform mat4 view;
+    uniform vec3 move, size;
+    uniform vec4 turn;
+    uniform float glow;
+    varying float light;
+    vec3 turned(vec3 v) { return v + 2.0 * cross(turn.xyz, cross(turn.xyz, v) + turn.w * v); }
+    void main() {
+      vec3 n = turned(normal);
+      light = max(glow, dot(n * n, vec3(0.6, n.y > 0.0 ? 1.0 : 0.5, 0.8)));
+      gl_Position = view * vec4(move + turned(at * size), 1.0);
+    }`));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `
+    precision mediump float;
+    uniform vec4 color;
+    varying float light;
+    void main() { gl_FragColor = vec4(color.rgb * light, color.a); }`));
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  const uniform = Object.fromEntries(["view", "move", "size", "turn", "glow", "color"].map(n => [n, gl.getUniformLocation(program, n)]));
+
+  // A unit cube, then the lines of a floor of one-block squares.
+  const [x0, y0, z0, x1, y1, z1] = data.size;
+  const mesh = [];
+  for (let axis = 0; axis < 3; axis++) for (const side of [0, 1]) {
+    for (const [u, v] of [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]) {
+      const p = [0, 0, 0], n = [0, 0, 0];
+      p[axis] = side; p[(axis + 1) % 3] = u; p[(axis + 2) % 3] = v; n[axis] = side * 2 - 1;
+      mesh.push(...p, ...n);
+    }
+  }
+  const reach = Math.ceil(Math.max(-x0, x1, -z0, z1, 1)) + 1;
+  for (let i = -reach; i <= reach; i++) mesh.push(i, 0, -reach, 0, 1, 0, i, 0, reach, 0, 1, 0, -reach, 0, i, 0, 1, 0, reach, 0, i, 0, 1, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh), gl.STATIC_DRAW);
+  for (const [name, offset] of [["at", 0], ["normal", 12]]) {
+    const place = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(place);
+    gl.vertexAttribPointer(place, 3, gl.FLOAT, false, 24, offset);
+  }
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+  const target = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
+  const radius = Math.max(0.5, Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2);
+  const camera = { yaw: 0.6, pitch: 0.3, distance: radius * 2.6 };
+
+  /** Projection times view, column by column, for a camera that circles the entity. */
+  function viewMatrix(aspect) {
+    const { yaw, pitch, distance } = camera;
+    const back = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
+    const up = [back[1] * right[2] - back[2] * right[1], back[2] * right[0] - back[0] * right[2], back[0] * right[1] - back[1] * right[0]];
+    const far = distance + radius * 20 + 50, near = distance / 100;
+    const focal = 1 / Math.tan(Math.PI / 8) * Math.min(1, aspect);
+    const dot = v => v[0] * target[0] + v[1] * target[1] + v[2] * target[2];
+    const depth = (far + near) / (near - far), shift = 2 * far * near / (near - far);
+    const rows = [right.map(v => v * focal / aspect), up.map(v => v * focal), back];
+    const ends = [-dot(right) * focal / aspect, -dot(up) * focal, -dot(back) - distance];
+    const out = [];
+    for (let c = 0; c < 3; c++) out.push(rows[0][c], rows[1][c], rows[2][c] * depth, -rows[2][c]);
+    return out.concat(ends[0], ends[1], ends[2] * depth + shift, -ends[2]);
+  }
+
+  const order = data.pieces.map((_, i) => i).sort((a, b) => data.pieces[b][0][3] - data.pieces[a][0][3]);
+  function draw(shapes) {
+    const scale = window.devicePixelRatio || 1;
+    const w = Math.round(canvas.clientWidth * scale), h = Math.round(canvas.clientHeight * scale);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniformMatrix4fv(uniform.view, false, viewMatrix(w / Math.max(1, h)));
+    gl.uniform3f(uniform.move, 0, 0, 0);
+    gl.uniform3f(uniform.size, 1, 1, 1);
+    gl.uniform4f(uniform.turn, 0, 0, 0, 1);
+    gl.uniform4f(uniform.color, 0.5, 0.52, 0.55, 0.5);
+    gl.drawArrays(gl.LINES, 36, mesh.length / 6 - 36);
+    for (const i of order) {
+      const [color, glows] = data.pieces[i], s = shapes[i];
+      gl.uniform3f(uniform.move, s[0], s[1], s[2]);
+      gl.uniform4f(uniform.turn, s[3], s[4], s[5], s[6]);
+      gl.uniform3f(uniform.size, s[7], s[8], s[9]);
+      gl.uniform1f(uniform.glow, glows ? 1 : 0);
+      gl.uniform4f(uniform.color, ...color.map(c => c / 255));
+      gl.drawArrays(gl.TRIANGLES, 0, 36);
+    }
+  }
+
+  let clip = null, tick = 0, playing = true, before = 0;
+  function play(on) {
+    playing = on;
+    $("play").textContent = on ? "Pause" : "Play";
+  }
+  function choose(i) {
+    clip = data.clips[i] || null;
+    tick = 0;
+    $("clip").value = clip ? i : -1;
+    $("time").max = clip ? clip.ticks : 0;
+    $("time").disabled = $("play").disabled = !clip;
+    play(!!clip);
+  }
+  $("clip").onchange = () => choose(+$("clip").value);
+  $("play").onclick = () => {
+    if (!playing && tick >= clip.ticks) tick = 0;
+    play(!playing);
+  };
+  $("time").oninput = () => { tick = +$("time").value; play(false); };
+  canvas.onpointerdown = e => canvas.setPointerCapture(e.pointerId);
+  canvas.onpointermove = e => {
+    if (!canvas.hasPointerCapture(e.pointerId)) return;
+    camera.yaw -= e.movementX * 0.008;
+    camera.pitch = Math.max(-1.5, Math.min(1.5, camera.pitch + e.movementY * 0.008));
+  };
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    camera.distance = Math.max(radius * 0.5, Math.min(radius * 20, camera.distance * Math.exp(e.deltaY * 0.001)));
+  }, { passive: false });
+
+  choose(data.clips.length ? 0 : -1);
+  requestAnimationFrame(function loop(now) {
+    if (clip && playing) {
+      tick += Math.min(100, now - before) / 50 * $("speed").value;
+      if (tick >= clip.ticks) {
+        if (clip.loop) tick %= clip.ticks; else { tick = clip.ticks; play(false); }
+      }
+    }
+    before = now;
+    $("time").value = tick;
+    $("tick").textContent = clip ? `${tick.toFixed(0)} / ${clip.ticks} ticks` : "";
+    $("rate").textContent = `${(+$("speed").value).toFixed(1)}x`;
+    draw(shapesAt(clip, tick));
+    requestAnimationFrame(loop);
+  });
+}
+</script>
+</html>

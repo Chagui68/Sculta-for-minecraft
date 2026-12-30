@@ -23,7 +23,7 @@ fn swapped(turned: impl Fn(Vec3) -> Vec3) -> [f64; 3] {
 }
 
 /// The way of writing `angles` that is closest to `last`, so nothing spins between two keys.
-fn nearest(angles: [f64; 3], last: [f64; 3]) -> [f64; 3] {
+pub(super) fn nearest(angles: [f64; 3], last: [f64; 3]) -> [f64; 3] {
     let [x, y, z] = angles;
     let close = |a: [f64; 3]| [0, 1, 2].map(|k| a[k] + 360.0 * ((last[k] - a[k]) / 360.0).round());
     let away = |a: &[f64; 3]| (0..3).map(|k| (a[k] - last[k]).abs()).sum::<f64>();

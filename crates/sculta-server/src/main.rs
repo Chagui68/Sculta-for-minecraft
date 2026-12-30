@@ -215,7 +215,9 @@ fn content_type_for(fmt: &str) -> &'static str {
         "step" | "stp" => "application/step",
         "png" => "image/png",
         "svg" => "image/svg+xml",
-        "json" | "geo.json" | "animation.json" | "bbmodel" => "application/json",
+        "json" | "geo.json" | "animation.json" | "bbmodel" | "rig.json" => "application/json",
+        "datapack.zip" => "application/zip",
+        "preview.html" => "text/html; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

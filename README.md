@@ -12,9 +12,10 @@
 | A block or an item | `.json` + `.png` | Java Edition resource packs and mods |
 | A creature or a machine | `.geo.json` + `.png` | Bedrock Edition, GeckoLib (`--cubes`) |
 | Its animations | `.animation.json` | Bedrock Edition, GeckoLib |
+| An animated entity made of block displays | `.datapack.zip`, `.rig.json`, `.preview.html` | Any world without mods, a plugin, your browser |
 | Something to edit or animate | `.bbmodel` | Blockbench |
 
-All six can also be imported, so `sculta convert` goes from any of them to `.glb`, `.obj`, `.stl` or the others.
+The first three and `.bbmodel` can also be imported, so `sculta convert` goes from any of them to `.glb`, `.obj`, `.stl` or the others.
 
 ```bash
 git clone https://github.com/Chagui68/Sculta-for-minecraft.git
@@ -165,13 +166,13 @@ It has no dependencies. See how to use it in [Cloudflare Workers, edge runtimes 
 | 3D printing and meshes | `.3mf`, `.stl`, `.obj`, `.ply`, `.off`, `.amf` |
 | CAD and 2D | `.step`, `.dxf`, `.svg` |
 | 3D editors and voxels | `.dae`, `.vox`, `.fbx`, `.blend` |
-| Minecraft | `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.animation.json`, `.bbmodel` |
+| Minecraft | `.schem`, `.litematic`, `.nbt`, `.json`, `.geo.json`, `.animation.json`, `.bbmodel`, `.datapack.zip`, `.rig.json`, `.preview.html` |
 
 Most formats can be both read and written. The exceptions:
 
 - `.dxf` and `.svg` are read as flat outlines and turned into solid shapes.
 - Reading `.step` needs `sculta-cad`, a separate tool you build from source.
-- `.animation.json` can only be written.
+- `.animation.json`, `.datapack.zip`, `.rig.json` and `.preview.html` can only be written.
 - Writing `.fbx` needs Blender, and `.blend` needs it both ways.
 
 See the [full format table](docs/reference/language-and-formats.md#export-and-import-formats).

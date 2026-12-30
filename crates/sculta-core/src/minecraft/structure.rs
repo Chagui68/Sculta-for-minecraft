@@ -124,6 +124,25 @@ fn named_block<'a>(part: &'a str, material: Option<&'a Material>) -> Option<&'a 
         .find(|n| is_block_state(n))
 }
 
+/// The block a face asks for by name, or else the one closest to its colour.
+pub(super) fn block_of(
+    part: &str,
+    mesh: &PolyMesh,
+    fi: usize,
+    nearest: &mut HashMap<[u8; 4], String>,
+    data_version: i32,
+) -> String {
+    let material = mesh.materials.get(usize::from(mesh.faces[fi].mat_id));
+    if let Some(state) = named_block(part, material) {
+        return state.to_string();
+    }
+    let rgba = face_rgba_u8(mesh, fi, [199, 204, 214, 255]);
+    nearest
+        .entry(rgba)
+        .or_insert_with(|| nearest_block(rgba, data_version))
+        .clone()
+}
+
 /// Turn a scene into blocks: one block per metre, or `opts.blocks` along the longest side.
 pub(super) fn from_scene(
     scene: &Scene,
@@ -177,18 +196,7 @@ pub(super) fn from_scene(
     for (part, mesh) in &parts {
         let values: Vec<u32> = (0..mesh.faces.len())
             .map(|fi| {
-                let material = mesh.materials.get(usize::from(mesh.faces[fi].mat_id));
-                let state = match named_block(part, material) {
-                    Some(state) => state.to_string(),
-                    None => {
-                        let fallback = [199, 204, 214, 255];
-                        let rgba = face_rgba_u8(mesh, fi, fallback);
-                        nearest
-                            .entry(rgba)
-                            .or_insert_with(|| nearest_block(rgba, opts.data_version))
-                            .clone()
-                    }
-                };
+                let state = block_of(part, mesh, fi, &mut nearest, opts.data_version);
                 if is_air(&state) {
                     return 0;
                 }

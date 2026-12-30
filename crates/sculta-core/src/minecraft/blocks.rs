@@ -119,6 +119,7 @@ const DATA_VERSIONS: &[(&str, i32)] = &[
     ("26.2", 4903),
     ("26.3", 5023),
     ("26.4", 5136),
+    ("26.4.1", 5141),
 ];
 
 /// Data version of 1.20.1, the default target.

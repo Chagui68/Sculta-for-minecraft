@@ -336,7 +336,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": format!("Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/{previews} (inline=false skips image embed) or Minecraft .schem/.litematic/.nbt/.json/.geo.json/.animation.json/.bbmodel."),
+            "description": format!("Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/{previews} (inline=false skips image embed) or Minecraft .schem/.litematic/.nbt/.json/.geo.json/.animation.json/.bbmodel/.rig.json/.datapack.zip/.preview.html."),
             "inputSchema": {
                 "type": "object",
                 "properties": {

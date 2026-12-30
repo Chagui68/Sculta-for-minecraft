@@ -1,6 +1,6 @@
 # Minecraft formats
 
-Sculta for Minecraft reads and writes six Minecraft formats, and writes a seventh for animations, on top of everything Sculta does. They work in `load()`, `sculta eval --out`, `sculta inspect`, `sculta convert`, the MCP `export` tool and the WASM build.
+Sculta for Minecraft reads and writes six Minecraft formats, and writes four more for animations, on top of everything Sculta does. They work in `load()`, `sculta eval --out`, `sculta inspect`, `sculta convert`, the MCP `export` tool and the WASM build.
 
 | Format | Extension | What it is for | Texture |
 | --- | --- | --- | --- |
@@ -11,6 +11,9 @@ Sculta for Minecraft reads and writes six Minecraft formats, and writes a sevent
 | Bedrock geometry | `.geo.json` | Bedrock entities and blocks, GeckoLib | PNG next to it |
 | Bedrock animations | `.animation.json` | Bedrock entities, GeckoLib. Export only | – |
 | Blockbench project | `.bbmodel` | Editing and animating in Blockbench | Inside the file |
+| Display data pack | `.datapack.zip` | An animated entity made of block displays, without mods or plugins. Export only | – |
+| Display rig | `.rig.json` | The same entity, for a plugin that poses the displays itself. Export only | – |
+| Display preview | `.preview.html` | Watching that entity and its clips in a browser. Export only | – |
 
 ## Coordinates
 
@@ -83,13 +86,57 @@ animate("walk", "leg", rot=[(0, 30, 0, 0), (0.5, -30, 0, 0), (1, 30, 0, 0)], pos
 - Java models follow their `parent` files. Flat items (`item/generated`) take the shape of their texture.
 - Items the game draws in code, such as chests and shields, have no model to import.
 
+## Entities made of block displays
+
+```bash
+sculta convert examples/minecraft/golem.sculta -o golem.preview.html,golem.datapack.zip,golem.rig.json --mc-version 1.21.11
+```
+
+A script with parts, groups and [`animate()`](#animations) becomes an entity: every box is a block display, every group a bone. [`golem.sculta`](../../examples/minecraft/golem.sculta) is a whole one, with a clip for standing, one for walking and one that plays once.
+
+- **Blocks:** a part takes the block its material is named after, `mat("minecraft:oak_log[axis=y]")`, or the one of the nearest colour. A display shows one block, so a box of several materials takes the most common. A block state that points somewhere is seen from an entity that looks south.
+- **Light:** a material with `emissive` shines in the dark.
+- **Shapes:** a box stays one display, whatever its angle. Anything else is rebuilt from cubes; `--blocks N` sets how many go along its longest side. One entity takes up to 4096 displays, but each one costs the server time while a clip plays, so build from boxes. On a desktop computer, 14 displays took 0.25 ms of the 50 ms of a tick, and 328 took 4.6 ms.
+- **Front:** the front of the scene (`-Y`) is where the entity looks, and its origin is at the feet.
+
+### Preview
+
+`golem.preview.html` is one file that opens in any browser, without a connection. Pick a clip, pause it, drag the time or slow it down; drag the model to turn it and use the wheel to come closer. It shows the same poses the data pack plays, with the average colour of each block instead of its texture. It is for watching: to change something, edit the script and convert again.
+
+### Data pack
+
+Put `golem.datapack.zip` in the `datapacks` folder of the world and run `/reload`. The name of the file is the namespace.
+
+| Function | What it does |
+| --- | --- |
+| `golem:summon` | Summons one where the command runs, looking the same way |
+| `golem:play/walk` | Plays a clip. There is one function for each |
+| `golem:stop` | Back to the resting pose |
+| `golem:turn` | Turns the displays to where the entity looks, after you turn it |
+| `golem:remove` | Removes it |
+
+- Each one acts on the golem that runs it, or else on the closest one: `execute as @e[tag=golem.root,distance=..5] run function golem:play/walk`.
+- The entity is a display with the tag `golem.root` that carries the others, so `tp` moves it whole. `ride @e[tag=golem.root,limit=1] mount <mob>` puts it on a mob, which carries it without turning it.
+- Looping clips go on until another one starts. A clip with `loop=false` goes back to rest by itself.
+- There is a pose every two ticks and the client draws the way between them, so a key that falls on an odd tick (0.05 s, 0.15 s…) is rounded off.
+- **Pass `--mc-version` with your release.** The default, 1.20.1, makes a pack for 1.19.4 to 1.20.6. 1.21 changed the names of its folders, and 26.3 the way it writes block states: an older pack shows no blocks there.
+
+### Rig
+
+`golem.rig.json` has the displays at rest, the bones with their pivots and the keys of each clip, in the format of the [MultiverseCreatures](https://github.com/SlimefunNewHorizons/MultiverseCreatures) model viewer. Its bosses are posed by the plugin with the same data, but the plugin does not load this file by itself.
+
+- Bones only turn, and only the outermost group travels. Other `pos` keys and all `scale` keys are left out, with a warning; the data pack and the preview have them.
+- Names are in capitals and the outermost group is `ROOT`. If there are several, one is made around them.
+- `LEG_R`, `SHIN_R`, `LEG_L` and `SHIN_L` walk on their own in the plugin, and `CAPE`, `HAIR` and `SKIRT` sway. Use the four legs or none.
+- Blocks are written as materials (`OAK_LOG`), so block states and blocks of mods are lost, with a warning.
+
 ## Versions
 
 `--mc-version` takes a release or a numeric data version. The default is 1.20.1 (3465).
 
-Known releases: 1.16.5, 1.17.1, 1.18.2, 1.19.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21, 1.21.1, 1.21.3, 1.21.4, 1.21.5, 1.21.6, 1.21.7, 1.21.8, 1.21.9, 1.21.10, 1.21.11, 26.1.1, 26.1.2, 26.2, 26.3, 26.4.
+Known releases: 1.16.5, 1.17.1, 1.18.2, 1.19.2, 1.19.4, 1.20.1, 1.20.2, 1.20.4, 1.20.6, 1.21, 1.21.1, 1.21.3, 1.21.4, 1.21.5, 1.21.6, 1.21.7, 1.21.8, 1.21.9, 1.21.10, 1.21.11, 26.1.1, 26.1.2, 26.2, 26.3, 26.4, 26.4.1.
 
-It decides the data version written in structures, which blocks may be chosen by colour, and which angles a Java model accepts.
+It decides the data version written in structures, which blocks may be chosen by colour, which angles a Java model accepts, and the format of a data pack.
 
 ## Command options
 
@@ -97,7 +144,7 @@ It decides the data version written in structures, which blocks may be chosen by
 | --- | --- | --- |
 | `--blocks <1..=512>` | Structures, rebuilt shapes | Longest side in blocks, or in cubes |
 | `--cubes` | `.geo.json`, `.bbmodel` | Build every shape from cubes |
-| `--mc-version <version>` | Structures, `.json` | Target release |
+| `--mc-version <version>` | Structures, `.json`, `.datapack.zip` | Target release |
 | `--texture <id>` | `.json` | Texture id |
 
 These belong to `sculta convert`. `sculta eval --out`, the MCP `export` tool and `sculta-cad convert` write the same formats with the default options.
@@ -107,4 +154,6 @@ These belong to `sculta convert`. `sculta eval --out`, the MCP `export` tool and
 - `.schem`, `.litematic` and `.nbt` files open in the Python libraries litemapy and nbtlib with the expected blocks. 168 vanilla structures were imported.
 - Java, Bedrock and Blockbench models made of cubes were compared in Blockbench.
 - `.animation.json` files were read with the GeckoLib 4.4.9 parser: times, order and signs match.
+- The data pack of `golem.sculta` was run in servers of 1.20.1, 1.21.4, 26.2 and 26.4.1. Every display was in the pose the preview shows, at every tick of every clip. How it looks in a client was not compared.
+- Its `.rig.json` was opened in the MultiverseCreatures viewer.
 - `poly_mesh` and Blockbench meshes were read back by Sculta. They have not been tested in Bedrock Edition.
